@@ -2,7 +2,7 @@
 <html lang="vi">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-wBrXrF2Jk6EjCM6Is4/o/UsBl4fuJNSEpeow4wlZjoI='; style-src 'sha256-rqhP023FRyArUHfst91ukUu5x0eWhjZLapKu3IReREE='; img-src 'none'; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; require-trusted-types-for 'script'; trusted-types 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-zriPiOrmb9OmXGjbXnx06RieuUmEPmigNPL6tFTaBxs='; style-src 'sha256-D2yMoCfpQfVXU0IGWu/VIBsOgbR/c8AjBeo0FHEydvM='; img-src 'none'; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; require-trusted-types-for 'script'; trusted-types 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <title>Vault V2</title>
@@ -413,7 +413,7 @@ button.row[aria-current="true"]:hover { background: var(--sel); }
   .nav-count { margin-left: auto; color: var(--nav-muted); font-size: 14px; }
   .nav-title { padding: 14px 12px 2px; font-size: 13px; font-weight: 700; color: var(--nav-muted); }
   .nav-spacer { flex: 1; min-height: 12px; }
-  .tabbar, .only-narrow, .shell.is-detail + .tabbar { display: none; }
+  .tabbar, .only-narrow, .list-back, .shell.is-detail + .tabbar { display: none; }
   .host { display: contents; }
   .shell.is-detail .pane-list { display: flex; }
   .pane-list { border-right: 1px solid var(--card-edge); background: var(--list-bg); -webkit-backdrop-filter: var(--card-filter); backdrop-filter: var(--card-filter); }
@@ -456,6 +456,7 @@ button.row[aria-current="true"]:hover { background: var(--sel); }
 .fm-item .fm-name { flex: 0 1 auto; }
 .fm-manage { color: var(--link); }
 .fm-manage .fm-name { flex: 1; }
+.fm-trash .fm-name { flex: 1; }
 .fm-title { padding: 10px 10px 4px 38px; font-size: 13px; font-weight: 700; color: var(--muted); }
 .fm-sep { height: 1px; margin: 4px 6px; background: var(--line); }
 .list-tools { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
@@ -481,6 +482,24 @@ button.row[aria-current="true"]:hover { background: var(--sel); }
 .selbar > .btn-row .btn .ic { display: none; } /* the labels are long: without the icons both fit on one line */
 .sel-box { min-width: 0; }
 .sel-box p { overflow-wrap: anywhere; }
+
+/* Grouped Vault view: cards of rows under small uppercase headings (layout only; existing tokens) */
+.groups { display: flex; flex-direction: column; gap: 16px; padding: 16px; min-width: 0; }
+.group { min-width: 0; }
+.group-h { margin: 0 0 6px 4px; font-size: 13px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted); overflow-wrap: anywhere; }
+.group-card { list-style: none; margin: 0; padding: 0; overflow: hidden; border: 1px solid var(--card-edge); border-radius: 14px; background: var(--card-bg); -webkit-backdrop-filter: var(--card-filter); backdrop-filter: var(--card-filter); box-shadow: var(--card-shadow); }
+.group-card > li:last-child > button { border-bottom: 0; }
+.grow { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 56px; padding: 8px 16px; border: 0; border-bottom: 1px solid var(--line); border-left: 4px solid transparent; background: transparent; color: var(--ink); font: inherit; text-align: left; cursor: pointer; }
+.grow:hover { background: var(--hover); }
+.grow .ic { flex: none; color: var(--link); }
+.grow-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.grow-count { flex: none; color: var(--muted); font-size: 14px; }
+.head-row .list-back { margin-left: -8px; }
+.head-row .page-title { min-width: 0; overflow-wrap: anywhere; }
+
+/* Trash: layout only (existing tokens and classes) */
+.trash p, .trash label { overflow-wrap: anywhere; }
+.trash .btn-row { flex-wrap: wrap; }
 
 /* Manage categories */
 .catm-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
@@ -1242,6 +1261,10 @@ const decryptContainer = async (key, parsed) => {
 // Untrusted input (files, shares) goes through sanitizeModel: allowlist copy, limits enforced, never truncated.
 
 
+/** How long an item stays in the trash before it is purged for good. */
+const TRASH_DAYS = 30;
+const MDL_DAY_MS = 86400000;
+
 const MODEL_LIMITS = Object.freeze({
   items: 5000,
   categories: 200,
@@ -1377,6 +1400,7 @@ function mdlItem(src, catIds, strict) {
     createdAt,
     updatedAt: mdlTime(mdlGet(src, 'updatedAt'), createdAt),
     passwordChangedAt: mdlTime(mdlGet(src, 'passwordChangedAt'), createdAt),
+    deletedAt: mdlTime(mdlGet(src, 'deletedAt'), null), // null = live; a time = in the trash since then
   };
 }
 
@@ -1486,11 +1510,24 @@ function mdlNow(opts) {
   return now;
 }
 
+/** True when the item is in the trash. An item without the field (old data) is live. */
+const isTrashed = (item) => Number.isSafeInteger(item.deletedAt);
+const liveItems = (model) => model.items.filter((i) => !isTrashed(i));
+const trashedItems = (model) => model.items.filter(isTrashed);
+
 const mdlCatIds = (model) => new Set(model.categories.map((c) => c.id));
 
+/** Index of a live item; a missing or trashed one is NOT_FOUND. */
 function mdlIndex(model, id) {
   const idx = model.items.findIndex((i) => i.id === id);
-  if (idx < 0) throw new ModelError('NOT_FOUND');
+  if (idx < 0 || isTrashed(model.items[idx])) throw new ModelError('NOT_FOUND');
+  return idx;
+}
+
+/** Index of an item that is in the trash; a missing or live one is NOT_FOUND. */
+function mdlTrashIndex(model, id) {
+  const idx = model.items.findIndex((i) => i.id === id);
+  if (idx < 0 || !isTrashed(model.items[idx])) throw new ModelError('NOT_FOUND');
   return idx;
 }
 
@@ -1500,7 +1537,7 @@ function addItem(model, fields, opts) {
   if (!mdlIsObj(fields)) throw new ModelError('INVALID_ITEM');
   if (model.items.length >= MODEL_LIMITS.items) throw new ModelError('ITEMS_MAX');
   if (model.items.some((i) => i.id === id)) throw new ModelError('DUPLICATE_ID');
-  const item = mdlItem({ ...fields, id, createdAt: now, updatedAt: now, passwordChangedAt: now }, mdlCatIds(model), true);
+  const item = mdlItem({ ...fields, id, createdAt: now, updatedAt: now, passwordChangedAt: now, deletedAt: null }, mdlCatIds(model), true);
   return { ...model, updatedAt: now, items: [...model.items, item] };
 }
 
@@ -1522,10 +1559,55 @@ function setFavorite(model, id, favorite, opts) {
   return updateItem(model, id, { favorite: favorite === true }, opts);
 }
 
+/** Moves a live item to the trash (soft delete). */
 function deleteItem(model, id, opts) {
   const now = mdlNow(opts);
   const idx = mdlIndex(model, id);
+  const items = model.items.slice();
+  items[idx] = { ...items[idx], deletedAt: now, updatedAt: now };
+  return { ...model, updatedAt: now, items };
+}
+
+/** Takes an item out of the trash. A category that no longer exists becomes "no category". */
+function restoreItem(model, id, opts) {
+  const now = mdlNow(opts);
+  const idx = mdlTrashIndex(model, id);
+  const items = model.items.slice();
+  items[idx] = mdlItem({ ...items[idx], deletedAt: null, updatedAt: now }, mdlCatIds(model), false);
+  return { ...model, updatedAt: now, items };
+}
+
+/** Removes one trashed item for good. */
+function purgeItem(model, id, opts) {
+  const now = mdlNow(opts);
+  const idx = mdlTrashIndex(model, id);
   return { ...model, updatedAt: now, items: model.items.filter((_, i) => i !== idx) };
+}
+
+/**
+ * Removes trashed items for good. With `opts.ids` (the ids the user confirmed) only those that are still in the trash
+ * go; without it every trashed item goes. Returns {model, removed}; with nothing to remove the same model comes back.
+ */
+function emptyTrash(model, opts) {
+  const now = mdlNow(opts);
+  const only = opts && Array.isArray(opts.ids) ? new Set(opts.ids) : null;
+  const items = model.items.filter((i) => !(isTrashed(i) && (only === null || only.has(i.id))));
+  const removed = model.items.length - items.length;
+  return { model: removed === 0 ? model : { ...model, updatedAt: now, items }, removed };
+}
+
+/**
+ * Removes the items that have been in the trash for more than TRASH_DAYS days. Returns {model, removed}.
+ * Does nothing when the clock looks wrong: earlier than the last write, or more than TRASH_DAYS days after it
+ * (the purge then happens at a later unlock, after a normal write).
+ */
+function purgeExpiredTrash(model, opts) {
+  const now = mdlNow(opts);
+  const limit = TRASH_DAYS * MDL_DAY_MS;
+  if (now < model.updatedAt || now - model.updatedAt > limit) return { model, removed: 0 };
+  const items = model.items.filter((i) => !(isTrashed(i) && now - i.deletedAt > limit));
+  const removed = model.items.length - items.length;
+  return { model: removed === 0 ? model : { ...model, updatedAt: now, items }, removed };
 }
 
 function mdlCategoryName(name) {
@@ -1584,7 +1666,7 @@ function moveItemsToCategory(model, itemIds, categoryId, opts) {
   if (!Array.isArray(itemIds)) throw new ModelError('INVALID_ITEM');
   if (categoryId !== null && !model.categories.some((c) => c.id === categoryId)) throw new ModelError('NOT_FOUND');
   const ids = new Set(itemIds);
-  for (const id of ids) if (!model.items.some((i) => i.id === id)) throw new ModelError('NOT_FOUND');
+  for (const id of ids) if (!model.items.some((i) => i.id === id && !isTrashed(i))) throw new ModelError('NOT_FOUND');
   let changed = 0;
   const items = model.items.map((i) => {
     if (!ids.has(i.id) || i.categoryId === categoryId) return i;
@@ -1618,9 +1700,10 @@ function foldSearchText(s) {
  */
 function searchItems(model, query) {
   const tokens = foldSearchText(query).split(/\s+/).filter(Boolean);
-  if (tokens.length === 0) return model.items.slice();
+  const live = liveItems(model);
+  if (tokens.length === 0) return live;
   const catName = new Map(model.categories.map((c) => [c.id, c.name]));
-  return model.items.filter((it) => {
+  return live.filter((it) => {
     const hay = [it.title, it.username, it.domain, it.categoryId ? catName.get(it.categoryId) || '' : '', it.notes].map(foldSearchText).join('\n');
     return tokens.every((t) => hay.includes(t));
   });
@@ -1630,7 +1713,9 @@ function searchItems(model, query) {
  * Merge only, never overwrite or delete (plan 5g).
  * Backup/import: same id and identical content -> skipped; same id, different content -> new copy with a new id
  * and `conflictSuffix` on the title (counted in conflicts, not in added); otherwise added.
- * Share: every item gets a new id.
+ * Share: every item gets a new id; items that are in the trash in the file are left out.
+ * An incoming trashed item (backup/import) gets deletedAt = now, a fresh 30 days from the import.
+ * deletedAt is ignored when comparing same-id items; an existing item keeps its own trash state.
  * @returns {{model: object, stats: {added: number, skipped: number, conflicts: number}}}
  */
 function mergeIntoModel(model, incoming, opts) {
@@ -1675,21 +1760,24 @@ function mergeIntoModel(model, incoming, opts) {
   const newItems = [];
   const known = mdlCatIds(model);
   for (const it of inc.items) {
+    if (isShare && isTrashed(it)) continue;
     if (isShare) {
       newItems.push({ ...it, id: fresh(), categoryId: mapCategory(it.categoryId) });
       stats.added += 1;
       continue;
     }
     const existing = byId.get(it.id);
+    const inTrash = isTrashed(it) ? now : null;
+    const sameContent = (a, b) => JSON.stringify({ ...mdlItem(a, known, false), deletedAt: null }) === JSON.stringify({ ...mdlItem(b, known, false), deletedAt: null });
     if (!existing) {
-      newItems.push({ ...it, categoryId: mapCategory(it.categoryId) });
+      newItems.push({ ...it, deletedAt: inTrash, categoryId: mapCategory(it.categoryId) });
       stats.added += 1;
-    } else if (JSON.stringify(mdlItem(existing, known, false)) === JSON.stringify(mdlItem(it, known, false))) {
+    } else if (sameContent(existing, it)) {
       stats.skipped += 1;
     } else {
       const title = it.title + suffix;
       if (title.length > MODEL_LIMITS.title) throw new ModelError('TITLE_TOO_LONG');
-      newItems.push({ ...it, id: fresh(), title, categoryId: mapCategory(it.categoryId) });
+      newItems.push({ ...it, deletedAt: inTrash, id: fresh(), title, categoryId: mapCategory(it.categoryId) });
       stats.conflicts += 1;
     }
   }
@@ -2651,10 +2739,10 @@ const vi = {
   'detail.maskedAria': '{label} đang che',
   'detail.customTitle': 'Trường tùy chỉnh',
   'detail.notesTitle': 'Ghi chú',
-  'detail.delete': 'Xóa mục',
-  'detail.confirmTitle': 'Xóa mục này?',
-  'detail.confirmText': '“{title}” sẽ bị xóa vĩnh viễn khỏi kho này. Không hoàn tác được; chỉ file sao lưu .vault mới đưa nó trở lại.',
-  'detail.confirmYes': 'Xóa vĩnh viễn',
+  'detail.delete': 'Chuyển vào thùng rác',
+  'detail.confirmTitle': 'Chuyển mục này vào thùng rác?',
+  'detail.confirmText': '“{title}” sẽ nằm trong thùng rác {days} ngày. Bạn có thể khôi phục trong thời gian đó; sau đó mục bị xóa vĩnh viễn.',
+  'detail.confirmYes': 'Chuyển vào thùng rác',
   'detail.confirmNo': 'Giữ lại',
   'detail.meta': 'Đổi mật khẩu lần cuối: {changed} · Cập nhật: {updated}',
   'detail.errCommit': 'Chưa lưu được thay đổi. Hãy thử lại.',
@@ -2710,11 +2798,12 @@ const vi = {
   'form.errGone': 'Mục này đã bị xóa ở nơi khác nên không lưu thay đổi được.',
   'form.errQuota': 'Bộ nhớ trình duyệt đã đầy nên chưa lưu được gì. Nội dung bạn nhập vẫn được giữ. Hãy giải phóng dung lượng rồi lưu lại.',
   'form.errItemsMax': 'Kho đã có {max} mục, là mức tối đa.',
+  'form.errItemsMaxTrash': 'Kho đã có {max} mục, là mức tối đa. Hãy dọn sạch thùng rác để có thêm chỗ.',
   'form.errGeneric': 'Chưa lưu được. Nội dung bạn nhập vẫn được giữ. Hãy thử lại.',
   'form.errCategory': 'Danh mục đã chọn không còn nữa. Hãy chọn danh mục khác rồi lưu lại.',
   'form.unsaved': 'Bạn có thay đổi chưa lưu. Hãy Lưu hoặc Hủy trước.',
   'form.saved': 'Đã lưu mục.',
-  'form.deleted': 'Đã xóa mục.',
+  'form.deleted': 'Đã chuyển mục vào thùng rác.',
 
   'health.title': 'Sức khỏe mật khẩu',
   'health.lead': 'Phân tích chạy ngay trên máy, không gửi đi đâu.',
@@ -2837,6 +2926,7 @@ const vi = {
   'import.err': 'Sai mật khẩu, hoặc file đã bị sửa/hỏng',
   'import.errTooLarge': 'File quá lớn. Tối đa 20 MiB.',
   'import.errTooMany': 'Nhập xong kho sẽ vượt giới hạn 5.000 mục nên chưa nhập được.',
+  'import.errTooManyTrash': 'Nhập xong kho sẽ vượt giới hạn 5.000 mục nên chưa nhập được. Dọn sạch thùng rác sẽ có thêm chỗ.',
   'import.errCommit': 'Chưa nhập được. Kho không thay đổi. Hãy thử lại.',
   'import.retryTitle': 'Nhập lại mật khẩu của file',
   'import.previewTitle': 'Xem trước nhập file',
@@ -2927,6 +3017,39 @@ const vi = {
   'restore.errGeneric': 'Chưa khôi phục được. Hãy thử lại.',
 
   'delete.backupFirst': 'Sao lưu trước: xuất file .vault',
+
+  'nav.trash': 'Thùng rác',
+  'trash.title': 'Thùng rác',
+  'trash.back': 'Quay lại kho',
+  'trash.itemBack': 'Quay lại thùng rác',
+  'trash.lead': 'Mục đã xóa nằm ở đây {days} ngày rồi tự bị xóa vĩnh viễn. Trong thời gian đó bạn có thể khôi phục.',
+  'trash.listLabel': 'Các mục trong thùng rác',
+  'trash.emptyTitle': 'Thùng rác trống',
+  'trash.emptyText': 'Mục bạn xóa sẽ nằm ở đây {days} ngày trước khi bị xóa vĩnh viễn.',
+  'trash.rowSub': 'Đã xóa {date} · còn {days} ngày',
+  'trash.rowSubOne': 'Đã xóa {date} · còn 1 ngày',
+  'trash.itemTitle': 'Mục trong thùng rác',
+  'trash.readOnly': 'Mục này đang ở thùng rác nên chỉ xem được. Khôi phục để sửa hoặc sao chép.',
+  'trash.restore': 'Khôi phục',
+  'trash.purge': 'Xóa vĩnh viễn',
+  'trash.purgeTitle': 'Xóa vĩnh viễn mục này?',
+  'trash.purgeText': '“{title}” sẽ bị xóa vĩnh viễn. Không hoàn tác được; chỉ file sao lưu .vault mới đưa nó trở lại.',
+  'trash.purgeYes': 'Xóa vĩnh viễn',
+  'trash.purgeNo': 'Giữ lại',
+  'trash.emptyBtn': 'Dọn sạch thùng rác ({count})',
+  'trash.emptyConfirmTitle': 'Dọn sạch thùng rác?',
+  'trash.emptyConfirmText': '{count} mục sẽ bị xóa vĩnh viễn. Không hoàn tác được; chỉ file sao lưu .vault mới đưa chúng trở lại.',
+  'trash.emptyConfirmYes': 'Dọn sạch',
+  'trash.restored': 'Đã khôi phục mục.',
+  'trash.purged': 'Đã xóa vĩnh viễn mục.',
+  'trash.emptied': 'Đã dọn sạch thùng rác ({count} mục).',
+  'trash.errGone': 'Một số mục vừa bị thay đổi ở nơi khác. Danh sách đã được cập nhật, hãy thử lại.',
+  'trash.errCommit': 'Chưa lưu được thay đổi. Hãy thử lại.',
+  'group.fav': 'Yêu thích ({count})',
+  'group.cats': 'Danh mục ({count})',
+  'group.none': 'Không có danh mục ({count})',
+  'group.trash': 'Thùng rác ({count})',
+  'group.back': 'Quay lại kho',
 };
 
 // ===== src/i18n/en.js =====
@@ -3141,10 +3264,10 @@ const en = {
   'detail.maskedAria': '{label} is hidden',
   'detail.customTitle': 'Custom fields',
   'detail.notesTitle': 'Notes',
-  'detail.delete': 'Delete item',
-  'detail.confirmTitle': 'Delete this item?',
-  'detail.confirmText': '“{title}” will be deleted from this vault for good. This cannot be undone; only a .vault backup file could bring it back.',
-  'detail.confirmYes': 'Delete for good',
+  'detail.delete': 'Move to trash',
+  'detail.confirmTitle': 'Move this item to the trash?',
+  'detail.confirmText': '“{title}” will stay in the trash for {days} days. You can restore it during that time; after that it is deleted for good.',
+  'detail.confirmYes': 'Move to trash',
   'detail.confirmNo': 'Keep it',
   'detail.meta': 'Password last changed: {changed} · Updated: {updated}',
   'detail.errCommit': 'The change could not be saved. Please try again.',
@@ -3200,11 +3323,12 @@ const en = {
   'form.errGone': 'This item was deleted elsewhere, so the changes cannot be saved.',
   'form.errQuota': 'The browser storage is full, so nothing was saved. What you typed is kept. Free some space and save again.',
   'form.errItemsMax': 'The vault already has {max} items, the maximum.',
+  'form.errItemsMaxTrash': 'The vault already has {max} items, the maximum. Empty the trash to free space.',
   'form.errGeneric': 'Not saved. What you typed is kept. Please try again.',
   'form.errCategory': 'The chosen category no longer exists. Pick another one and save again.',
   'form.unsaved': 'You have unsaved changes. Save or cancel them first.',
   'form.saved': 'Item saved.',
-  'form.deleted': 'Item deleted.',
+  'form.deleted': 'Item moved to the trash.',
 
   'health.title': 'Password health',
   'health.lead': 'The analysis runs on this device and sends nothing anywhere.',
@@ -3327,6 +3451,7 @@ const en = {
   'import.err': 'Wrong password, or the file was modified or damaged',
   'import.errTooLarge': 'The file is too large. The limit is 20 MiB.',
   'import.errTooMany': 'After this import the vault would be over the limit of 5,000 items, so nothing was imported.',
+  'import.errTooManyTrash': 'After this import the vault would be over the limit of 5,000 items, so nothing was imported. Emptying the trash frees space.',
   'import.errCommit': 'The import failed. The vault is unchanged. Please try again.',
   'import.retryTitle': 'Enter the file password again',
   'import.previewTitle': 'Import preview',
@@ -3417,6 +3542,39 @@ const en = {
   'restore.errGeneric': 'The vault could not be restored. Please try again.',
 
   'delete.backupFirst': 'Back up first: export a .vault file',
+
+  'nav.trash': 'Trash',
+  'trash.title': 'Trash',
+  'trash.back': 'Back to the vault',
+  'trash.itemBack': 'Back to the trash',
+  'trash.lead': 'Deleted items stay here for {days} days and are then deleted for good. You can restore them until then.',
+  'trash.listLabel': 'Items in the trash',
+  'trash.emptyTitle': 'The trash is empty',
+  'trash.emptyText': 'Items you delete stay here for {days} days before they are deleted for good.',
+  'trash.rowSub': 'Deleted {date} · {days} days left',
+  'trash.rowSubOne': 'Deleted {date} · 1 day left',
+  'trash.itemTitle': 'Item in the trash',
+  'trash.readOnly': 'This item is in the trash, so it is read-only. Restore it to edit or copy it.',
+  'trash.restore': 'Restore',
+  'trash.purge': 'Delete for good',
+  'trash.purgeTitle': 'Delete this item for good?',
+  'trash.purgeText': '“{title}” will be deleted for good. This cannot be undone; only a .vault backup file could bring it back.',
+  'trash.purgeYes': 'Delete for good',
+  'trash.purgeNo': 'Keep it',
+  'trash.emptyBtn': 'Empty the trash ({count})',
+  'trash.emptyConfirmTitle': 'Empty the trash?',
+  'trash.emptyConfirmText': '{count} items will be deleted for good. This cannot be undone; only a .vault backup file could bring them back.',
+  'trash.emptyConfirmYes': 'Empty the trash',
+  'trash.restored': 'Item restored.',
+  'trash.purged': 'Item deleted for good.',
+  'trash.emptied': 'The trash was emptied ({count} items).',
+  'trash.errGone': 'Some items were just changed elsewhere. The list has been updated; please try again.',
+  'trash.errCommit': 'The change could not be saved. Please try again.',
+  'group.fav': 'Favorites ({count})',
+  'group.cats': 'Categories ({count})',
+  'group.none': 'No category ({count})',
+  'group.trash': 'Trash ({count})',
+  'group.back': 'Back to the vault',
 };
 
 // ===== src/i18n/zh-CN.js =====
@@ -3631,10 +3789,10 @@ const zhCN = {
   'detail.maskedAria': '{label}已隐藏',
   'detail.customTitle': '自定义字段',
   'detail.notesTitle': '备注',
-  'detail.delete': '删除条目',
-  'detail.confirmTitle': '删除此条目？',
-  'detail.confirmText': '“{title}”将从此保险库中永久删除，无法撤销；只有 .vault 备份文件才能找回。',
-  'detail.confirmYes': '永久删除',
+  'detail.delete': '移到回收站',
+  'detail.confirmTitle': '将此条目移到回收站？',
+  'detail.confirmText': '“{title}”将在回收站中保留 {days} 天。期间可以恢复；之后将被永久删除。',
+  'detail.confirmYes': '移到回收站',
   'detail.confirmNo': '保留',
   'detail.meta': '密码上次更改：{changed} · 更新：{updated}',
   'detail.errCommit': '未能保存更改，请重试。',
@@ -3690,11 +3848,12 @@ const zhCN = {
   'form.errGone': '此条目已在别处被删除，因此无法保存更改。',
   'form.errQuota': '浏览器存储空间已满，什么都没有保存。你输入的内容仍保留。请释放空间后再保存。',
   'form.errItemsMax': '保险库已有 {max} 个条目，达到上限。',
+  'form.errItemsMaxTrash': '保险库已有 {max} 个条目，达到上限。请清空回收站以腾出空间。',
   'form.errGeneric': '未能保存。你输入的内容仍保留。请重试。',
   'form.errCategory': '所选分类已不存在。请选择其他分类后再保存。',
   'form.unsaved': '你有尚未保存的更改。请先保存或取消。',
   'form.saved': '条目已保存。',
-  'form.deleted': '条目已删除。',
+  'form.deleted': '条目已移到回收站。',
 
   'health.title': '密码健康',
   'health.lead': '分析在本设备上运行，不会发送到任何地方。',
@@ -3817,6 +3976,7 @@ const zhCN = {
   'import.err': '密码错误，或文件已被修改或损坏',
   'import.errTooLarge': '文件太大。上限为 20 MiB。',
   'import.errTooMany': '导入后保险库将超过 5,000 条的上限，因此未导入。',
+  'import.errTooManyTrash': '导入后保险库将超过 5,000 条的上限，因此未导入。清空回收站可腾出空间。',
   'import.errCommit': '导入失败。保险库没有变化。请重试。',
   'import.retryTitle': '重新输入文件密码',
   'import.previewTitle': '导入预览',
@@ -3907,6 +4067,39 @@ const zhCN = {
   'restore.errGeneric': '无法恢复保险库，请重试。',
 
   'delete.backupFirst': '先备份：导出 .vault 文件',
+
+  'nav.trash': '回收站',
+  'trash.title': '回收站',
+  'trash.back': '返回保险库',
+  'trash.itemBack': '返回回收站',
+  'trash.lead': '已删除的条目会在这里保留 {days} 天，之后将被永久删除。期间可以恢复。',
+  'trash.listLabel': '回收站中的条目',
+  'trash.emptyTitle': '回收站是空的',
+  'trash.emptyText': '你删除的条目会在这里保留 {days} 天，然后被永久删除。',
+  'trash.rowSub': '删除于 {date} · 还剩 {days} 天',
+  'trash.rowSubOne': '删除于 {date} · 还剩 1 天',
+  'trash.itemTitle': '回收站中的条目',
+  'trash.readOnly': '此条目在回收站中，只能查看。恢复后才能编辑或复制。',
+  'trash.restore': '恢复',
+  'trash.purge': '永久删除',
+  'trash.purgeTitle': '永久删除此条目？',
+  'trash.purgeText': '“{title}”将被永久删除，无法撤销；只有 .vault 备份文件才能找回。',
+  'trash.purgeYes': '永久删除',
+  'trash.purgeNo': '保留',
+  'trash.emptyBtn': '清空回收站（{count}）',
+  'trash.emptyConfirmTitle': '清空回收站？',
+  'trash.emptyConfirmText': '{count} 个条目将被永久删除，无法撤销；只有 .vault 备份文件才能找回。',
+  'trash.emptyConfirmYes': '清空',
+  'trash.restored': '条目已恢复。',
+  'trash.purged': '条目已永久删除。',
+  'trash.emptied': '回收站已清空（{count} 个条目）。',
+  'trash.errGone': '部分条目刚在别处被更改。列表已更新，请重试。',
+  'trash.errCommit': '未能保存更改，请重试。',
+  'group.fav': '收藏 ({count})',
+  'group.cats': '分类 ({count})',
+  'group.none': '无分类 ({count})',
+  'group.trash': '回收站 ({count})',
+  'group.back': '返回保险库',
 };
 
 // ===== src/i18n/i18n.js =====
@@ -4532,7 +4725,7 @@ function generateSharePassword() {
  */
 const createShareFile = async ({ model, itemIds, password }) => {
   const chosen = new Set(Array.isArray(itemIds) ? itemIds : []);
-  const items = model.items.filter((i) => chosen.has(i.id)).map((i) => ({ ...i, customFields: i.customFields.map((f) => ({ ...f })) }));
+  const items = model.items.filter((i) => chosen.has(i.id) && !isTrashed(i)).map((i) => ({ ...i, customFields: i.customFields.map((f) => ({ ...f })) }));
   if (items.length === 0) throw new BackupError('NOTHING_SELECTED');
   if (!meetsSecretBar(password).ok) throw new BackupError('BAD_SECRET');
   const used = new Set(items.map((i) => i.categoryId).filter(Boolean));
@@ -5491,6 +5684,7 @@ function monogramClass(title) {
 
 
 
+
 const XF_SHARE_TYPE = 3; // container type of a share file
 const xfCard = (titleKey, ...kids) => uiEl('section', { cls: 'card' }, uiEl('h2', { cls: 'card-title', k: titleKey }), kids);
 const xfKb = (size) => Math.max(1, Math.ceil(size / 1024));
@@ -5682,7 +5876,7 @@ function xfImportView(app) {
           const preview = previewImport(model, opened.model, opened.info, { now: ctx.now(), newId: ctx.randomId, conflictSuffix: suffix });
           decoded = { incoming: opened.model, info: opened.info, preview, suffix };
         } catch (inner) {
-          failure = inner && inner.code === 'ITEMS_MAX' ? { key: 'import.errTooMany', code: inner.code } : { key: 'import.err', code: null };
+          failure = inner && inner.code === 'ITEMS_MAX' ? { key: trashedItems(model).length > 0 ? 'import.errTooManyTrash' : 'import.errTooMany', code: inner.code } : { key: 'import.err', code: null };
         }
       }
     } catch (inner) {
@@ -5715,7 +5909,8 @@ function xfImportView(app) {
     }
     if (!alive || r.code === 'NOT_OPEN') return;
     button.disabled = false;
-    err.show(r.code === 'ITEMS_MAX' ? 'import.errTooMany' : 'import.errCommit', undefined, r.code);
+    const cur = app.model();
+    err.show(r.code === 'ITEMS_MAX' ? (cur && trashedItems(cur).length > 0 ? 'import.errTooManyTrash' : 'import.errTooMany') : 'import.errCommit', undefined, r.code);
   }
 
   const off = tr.onChange(paintPick);
@@ -5740,7 +5935,7 @@ function xfShareView(app) {
   // Step 1: the items.
   const step1Title = uiEl('h2', { cls: 'card-title', k: 'share.step1', kp: { count: { $n: 0 } } });
   const list = uiEl('div');
-  const items = model ? model.items.slice().sort((a, b) => a.title.localeCompare(b.title)) : [];
+  const items = model ? liveItems(model).sort((a, b) => a.title.localeCompare(b.title)) : [];
   for (const it of items) {
     const id = uiId('sh');
     const input = uiEl('input', { id, type: 'checkbox' });
@@ -6049,6 +6244,7 @@ function xfRestoreView(ctx) {
 // carries item ids and numbers, never a password.
 
 
+
 const AUDIT_WEAK_BITS = 40;
 
 /**
@@ -6064,7 +6260,8 @@ function createAuditor(opts) {
     const weak = [];
     const weakBits = new Map();
     let scanned = 0;
-    for (const it of model.items) {
+    const live = liveItems(model); // items in the trash are not part of any report
+    for (const it of live) {
       seen.add(it.id);
       if (it.password === '') continue;
       scanned += 1;
@@ -6087,7 +6284,7 @@ function createAuditor(opts) {
     byPassword.clear();
     return {
       scanned,
-      total: model.items.length,
+      total: live.length,
       groups,
       duplicateCount: dupIds.size,
       weak,
@@ -6111,23 +6308,25 @@ function createAuditor(opts) {
 // Esc closes and returns the focus to the button, a press outside closes. Names go in through textContent only.
 
 
+
 const FM_NONE = { kind: 'none', id: null };
 
 function fmSame(a, b) {
   return a.kind === b.kind && a.id === b.id;
 }
 
-/** Counts per filter for the menu: all, favorites, no category, and a Map of category id -> count. */
+/** Counts per filter for the menu: all, favorites, no category, trash, and a Map of category id -> count. Trashed items count only in `trash`. */
 function fmCounts(model) {
   const cats = new Map();
   let none = 0;
   let fav = 0;
-  for (const it of model.items) {
+  const live = liveItems(model);
+  for (const it of live) {
     if (it.favorite) fav += 1;
     if (it.categoryId) cats.set(it.categoryId, (cats.get(it.categoryId) || 0) + 1);
     else none += 1;
   }
-  return { all: model.items.length, fav, none, cats };
+  return { all: live.length, fav, none, cats, trash: trashedItems(model).length };
 }
 
 function fmView(app) {
@@ -6223,6 +6422,14 @@ function fmView(app) {
       ...model.categories.map((cat) => entry({ kind: 'cat', id: cat.id }, uiEl('span', { cls: 'fm-name', text: cat.name }), c.cats.get(cat.id) || 0)),
       entry(FM_NONE, uiEl('span', { cls: 'fm-name', k: 'catm.noCat' }), c.none),
       uiEl('div', { cls: 'fm-sep', role: 'separator' }),
+      uiEl(
+        'button',
+        { type: 'button', cls: 'fm-item fm-trash', role: 'menuitem', tabindex: '-1', on: { click: () => { close(false); app.openTrash(); } } },
+        uiIcon('trash'),
+        uiEl('span', { cls: 'fm-name', k: 'nav.trash' }),
+        ' ',
+        uiEl('span', { cls: 'fm-count', k: 'filter.count', kp: { count: { $n: c.trash } } }),
+      ),
       uiEl(
         'button',
         { type: 'button', cls: 'fm-item fm-manage', role: 'menuitem', tabindex: '-1', on: { click: () => { close(false); app.openCategoryManager(); } } },
@@ -6426,6 +6633,8 @@ function selView(app, onChange) {
 
 
 const LS_PAGE = 200;
+/** More uncategorized items than this collapse into one "No category" row in the grouped view. */
+const LS_NONE_MAX = 100;
 
 /** Items for the current search and filter, sorted by title for the current language. */
 function lsVisibleItems(model, ui) {
@@ -6486,6 +6695,7 @@ function lsView(app) {
     uiEl('span', { cls: 'only-narrow' }, Object.values(narrowTitle)),
     uiEl('span', { cls: 'only-wide' }, Object.values(wideTitle)),
   );
+  const back = uiEl('button', { type: 'button', cls: 'icon-btn list-back', hidden: true, ka: { 'aria-label': 'group.back' }, on: { click: () => { app.setFilter({ kind: 'all', id: null }); uiFocus(title); } } }, uiIcon('back'));
   const count = uiEl('span', { cls: 'head-count' });
   const lockNarrow = uiEl('button', { type: 'button', cls: 'icon-btn only-narrow', ka: { 'aria-label': 'nav.lock' }, on: { click: () => app.ctx.session.lock('manual') } }, uiIcon('lock'));
   const add = wgButton({ key: 'list.add', icon: 'plus', cls: 'btn--primary', on: { click: () => app.openForm(null) } });
@@ -6499,7 +6709,7 @@ function lsView(app) {
   const head = uiEl(
     'div',
     { cls: 'pane-head' },
-    uiEl('div', { cls: 'head-row' }, title, count, lockNarrow, add.root),
+    uiEl('div', { cls: 'head-row' }, back, title, count, lockNarrow, add.root),
     uiEl('div', { cls: 'search-row' }, uiEl('div', { cls: 'search' }, uiEl('label', { cls: 'sr-only', for: searchId, k: 'list.searchLabel' }), uiIcon('search'), search), filterMenu.root),
     uiEl('div', { cls: 'list-tools' }, tag, sel.startBtn),
     sel.top,
@@ -6524,6 +6734,7 @@ function lsView(app) {
       parts.cat.textContent = cat ? cat.name : '';
     }
     tag.hidden = kind === 'all';
+    back.hidden = kind === 'all';
     if (kind !== 'all') {
       const name = filterName(model);
       uiSetText(tagText, 'filter.active', { name });
@@ -6534,7 +6745,7 @@ function lsView(app) {
 
   /** Shown when nothing is listed: either the vault is empty, or the search and filter match nothing. */
   function emptyState(model) {
-    if (model.items.length === 0) {
+    if (liveItems(model).length === 0) {
       const addFirst = wgButton({ key: 'main.emptyAdd', icon: 'plus', cls: 'btn--primary', on: { click: () => app.openForm(null) } });
       return uiEl('div', { cls: 'empty' }, uiIcon('vault', 'ic--lg'), uiEl('h2', { cls: 'empty-title', k: 'main.emptyTitle' }), uiEl('p', { k: 'main.emptyText' }), addFirst.root);
     }
@@ -6555,6 +6766,45 @@ function lsView(app) {
     return uiEl('div', { cls: 'empty' }, uiIcon('search', 'ic--lg'), uiEl('h2', { cls: 'empty-title', k: 'list.noResultTitle' }), text, clear.root);
   }
 
+  /** A group row (not an item): icon, name, count at the end. Tapping it runs onClick. */
+  function groupRow(icon, nameNode, n, onClick) {
+    return uiEl(
+      'li',
+      null,
+      uiEl('button', { type: 'button', cls: 'grow', on: { click: onClick } }, uiIcon(icon), nameNode, ' ', uiEl('span', { cls: 'grow-count', k: 'nav.count', kp: { count: { $n: n } } })),
+    );
+  }
+  function groupSection(key, n, rows) {
+    return uiEl('section', { cls: 'group' }, uiEl('h2', { cls: 'group-h', k: key, kp: { count: { $n: n } } }), uiEl('ul', { cls: 'group-card' }, rows));
+  }
+  const openFilter = (filter) => () => {
+    app.setFilter(filter);
+    uiFocus(title);
+  };
+
+  /** The home view of the Vault tab: Favorites, Categories, No category, Trash (empty groups are left out, except the Trash). */
+  function groupedView(model, all) {
+    const report = app.report();
+    const sections = [];
+    const favs = all.filter((it) => it.favorite);
+    if (favs.length > 0) sections.push(groupSection('group.fav', favs.length, favs.map((it) => lsRow(app, it, report, sel))));
+    if (model.categories.length > 0) {
+      const counts = new Map();
+      for (const it of all) if (it.categoryId) counts.set(it.categoryId, (counts.get(it.categoryId) || 0) + 1);
+      const rows = model.categories.map((cat) => groupRow('folder', uiEl('span', { cls: 'grow-name', text: cat.name }), counts.get(cat.id) || 0, openFilter({ kind: 'cat', id: cat.id })));
+      sections.push(groupSection('group.cats', model.categories.length, rows));
+    }
+    const none = all.filter((it) => !it.categoryId);
+    if (none.length > LS_NONE_MAX) {
+      sections.push(groupSection('group.none', none.length, [groupRow('folder', uiEl('span', { cls: 'grow-name', k: 'catm.noCat' }), none.length, openFilter({ kind: 'none', id: null }))]));
+    } else if (none.length > 0) {
+      sections.push(groupSection('group.none', none.length, none.map((it) => lsRow(app, it, report, sel))));
+    }
+    const trashed = trashedItems(model).length;
+    sections.push(groupSection('group.trash', trashed, [groupRow('trash', uiEl('span', { cls: 'grow-name', k: 'nav.trash' }), trashed, () => app.openTrash())]));
+    return uiEl('div', { cls: 'groups' }, sections);
+  }
+
   /** focusIndex: after "show more", the first newly shown row takes the focus. */
   function refresh(focusIndex) {
     const model = app.model();
@@ -6567,6 +6817,10 @@ function lsView(app) {
     uiSetText(count, filtered ? 'list.countResults' : 'main.count', { count: { $n: all.length } });
     if (all.length === 0) {
       body.replaceChildren(emptyState(model));
+      return;
+    }
+    if (!filtered && !sel.isOn()) {
+      body.replaceChildren(groupedView(model, all));
       return;
     }
     const report = app.report();
@@ -6684,7 +6938,8 @@ function dtView(app) {
 
   function render() {
     const model = app.model();
-    const it = model && currentId ? model.items.find((i) => i.id === currentId) : null;
+    const found = model && currentId ? model.items.find((i) => i.id === currentId) : null;
+    const it = found && !isTrashed(found) ? found : null; // an item in the trash has no live detail
     if (!it) {
       root.replaceChildren(uiEl('div', { cls: 'empty' }, uiIcon('lock', 'ic--lg'), uiEl('h2', { cls: 'empty-title', k: 'detail.emptyTitle' }), uiEl('p', { k: 'detail.emptyText' })));
       return;
@@ -6754,7 +7009,7 @@ function dtView(app) {
         'div',
         { cls: 'card card--danger', role: 'alertdialog', ka: { 'aria-label': 'detail.confirmTitle' } },
         uiEl('h3', { cls: 'card-title', k: 'detail.confirmTitle' }),
-        uiEl('p', { k: 'detail.confirmText', kp: { title: it.title } }),
+        uiEl('p', { k: 'detail.confirmText', kp: { title: it.title, days: { $n: TRASH_DAYS } } }),
         uiEl('div', { cls: 'btn-row' }, no, yes),
       );
       wgTrapConfirm(confirmBox, () => no.click());
@@ -7281,7 +7536,9 @@ function frmView(app, opts) {
     } else if (code === 'QUOTA') {
       failBanner.show('form.errQuota', undefined, code);
     } else if (code === 'ITEMS_MAX') {
-      failBanner.show('form.errItemsMax', { max: { $n: MODEL_LIMITS.items } }, code);
+      const m = app.model();
+      const hasTrash = !!m && m.items.some(isTrashed);
+      failBanner.show(hasTrash ? 'form.errItemsMaxTrash' : 'form.errItemsMax', { max: { $n: MODEL_LIMITS.items } }, code);
     } else if (code === 'CATEGORY_NOT_FOUND') {
       failBanner.show('form.errCategory', undefined, code);
     } else if (code === 'BAD_URL') {
@@ -7385,7 +7642,8 @@ function frmView(app, opts) {
       fillCategories();
       if (busy || catBusy || !item) return;
       const model = app.model();
-      const cur = model ? model.items.find((i) => i.id === item.id) : null;
+      const found = model ? model.items.find((i) => i.id === item.id) : null;
+      const cur = found && !isTrashed(found) ? found : null; // moved to the trash elsewhere: gone for this form
       if (!cur) {
         failBanner.show('form.errGone');
         return;
@@ -7420,6 +7678,7 @@ function frmView(app, opts) {
 
 
 
+
 function hlRow(app, it, badge) {
   return uiEl(
     'li',
@@ -7450,7 +7709,7 @@ function hlView(app) {
     const model = app.model();
     if (!model) return;
     const report = app.report();
-    const byId = new Map(model.items.map((it) => [it.id, it]));
+    const byId = new Map(liveItems(model).map((it) => [it.id, it]));
     const stat = (value, key) => uiEl('div', { cls: 'stat' }, uiEl('strong', { text: String(value) }), uiEl('span', { k: key }));
     const parts = [
       uiEl('p', { cls: 'lead', k: 'health.lead' }),
@@ -7487,6 +7746,7 @@ function hlView(app) {
 // ===== src/ui/notices.js =====
 // Notices above the open vault: the draft that survived a lock (plan 5a), the last change that could not be
 // saved after a lock (plan section 2), and a short "saved" confirmation. All text goes in through i18n keys.
+
 
 
 
@@ -7556,7 +7816,7 @@ function ntView(app) {
       if (!f) return;
       const model = app.model();
       const ids = Array.isArray(f.itemIds) ? f.itemIds : [];
-      const item = model ? model.items.find((i) => ids.includes(i.id)) : null;
+      const item = model ? model.items.find((i) => ids.includes(i.id) && !isTrashed(i)) : null;
       failedId = item ? item.id : null;
       openItem.hidden = failedId === null;
       if (item) uiSetText(failed.text, 'notice.failText', { title: item.title });
@@ -7591,7 +7851,7 @@ function ntView(app) {
 function catCounts(model) {
   const counts = new Map();
   let none = 0;
-  for (const it of model.items) {
+  for (const it of liveItems(model)) {
     if (it.categoryId) counts.set(it.categoryId, (counts.get(it.categoryId) || 0) + 1);
     else none += 1;
   }
@@ -7807,6 +8067,280 @@ function catView(app) {
   };
 }
 
+// ===== src/ui/trash.js =====
+// The Trash screen: items deleted in the last TRASH_DAYS days. A list (newest first, with the date and the days left),
+// a read-only view of one item with "Restore" and "Delete for good", and "Empty the trash". Every action is ONE session
+// commit; a failed commit changes nothing and says so (a vanished or changed item gets its own "changed elsewhere" text).
+// The read-only view has no copy buttons and no edit. User text only goes in through textContent.
+
+
+
+
+
+const TR_DAY_MS = 86400000;
+const TR_MASK = '••••••••••••'; // fixed length: hides the real one
+const TR_KIND_KEYS = { text: 'form.kindText', secret: 'form.kindSecret', pin: 'form.kindPin', card: 'form.kindCard' };
+
+/** Whole days left before an item deleted at `deletedAt` is purged (0 or more). */
+function trDaysLeft(deletedAt, now) {
+  return Math.max(0, Math.ceil((deletedAt + TRASH_DAYS * TR_DAY_MS - now) / TR_DAY_MS));
+}
+
+function trSub(it, now) {
+  const days = trDaysLeft(it.deletedAt, now);
+  return days <= 1
+    ? uiEl('span', { cls: 'row-sub', k: 'trash.rowSubOne', kp: { date: { $d: it.deletedAt } } })
+    : uiEl('span', { cls: 'row-sub', k: 'trash.rowSub', kp: { date: { $d: it.deletedAt }, days: { $n: days } } });
+}
+
+function trView(app) {
+  let alive = true;
+  let busy = false;
+  let openId = null; // the item shown read-only, or null for the list
+  let panel = null; // the open confirm box: {kind: 'purge'|'empty', node, no, yes}
+  let status = null; // {gone: boolean, code} after a failed action
+  const revealed = new Set();
+
+  const title = uiEl('h1', { cls: 'page-title', k: 'trash.title', tabindex: '-1' });
+  const back = uiEl('button', { type: 'button', cls: 'icon-btn', on: { click: () => goBack() } }, uiIcon('back'));
+  const body = uiEl('div', { cls: 'pane-inner trash' });
+  const root = uiEl('section', { cls: 'pane pane-main', ka: { 'aria-label': 'trash.title' } }, uiEl('header', { cls: 'topbar' }, back, title), body);
+
+  const model = () => app.model();
+  const now = () => app.ctx.now();
+
+  function goBack() {
+    if (busy) return;
+    if (openId !== null) {
+      openId = null;
+      panel = null;
+      status = null;
+      revealed.clear();
+      render();
+      uiFocus(title);
+    } else {
+      app.closeTrash();
+    }
+  }
+
+  async function run(mutator, onOk) {
+    if (busy) return;
+    busy = true;
+    status = null;
+    paintBusy();
+    const r = await app.session.commit(mutator);
+    busy = false;
+    if (!alive) return;
+    if (r.ok) {
+      panel = null;
+      status = null;
+      onOk();
+      return;
+    }
+    status = { gone: r.code === 'NOT_FOUND' || r.code === 'EDIT_CONFLICT', code: r.code };
+    render();
+    if (panel && panel.yes) uiFocus(panel.yes);
+  }
+  function paintBusy() {
+    for (const b of body.querySelectorAll('button')) b.disabled = busy;
+    back.disabled = busy;
+  }
+
+  function finish(flashKey, params) {
+    openId = null;
+    panel = null;
+    revealed.clear();
+    render();
+    app.flash(flashKey, params);
+    uiFocus(title);
+  }
+
+  function confirmBox(kind, titleKey, textKey, textParams, yesKey, yesAction) {
+    const no = uiEl('button', { type: 'button', cls: 'btn', on: { click: () => { if (busy) return; panel = null; render(); uiFocus(body.querySelector(kind === 'purge' ? '.btn--danger' : '.trash-empty-btn')); } } }, uiEl('span', { k: kind === 'purge' ? 'trash.purgeNo' : 'common.cancel' }));
+    const yes = uiEl('button', { type: 'button', cls: 'btn btn--danger-solid', on: { click: yesAction } }, uiIcon('trash'), uiEl('span', { k: yesKey }));
+    const node = uiEl(
+      'div',
+      { cls: 'card card--danger', role: 'alertdialog', ka: { 'aria-label': titleKey } },
+      uiEl('h3', { cls: 'card-title', k: titleKey }),
+      uiEl('p', { k: textKey, kp: textParams }),
+      uiEl('div', { cls: 'btn-row' }, no, yes),
+    );
+    wgTrapConfirm(node, () => { if (!busy) no.click(); });
+    panel = { kind, node, no, yes };
+    queueMicrotask(() => uiFocus(no));
+    return node;
+  }
+
+  function banner() {
+    if (status === null) return null;
+    const b = wgBanner({ kind: 'danger', icon: 'alert', role: 'alert', textKey: status.gone ? 'trash.errGone' : 'trash.errCommit' });
+    b.show(null, undefined, status.code);
+    return b.root;
+  }
+
+  // ---- one item, read only ----
+  function plainRow(labelNode, kindKey, valueNode, buttons) {
+    return uiEl('li', null, uiEl('div', { cls: 'kv-main' }, uiEl('span', { cls: 'kv-label' }, labelNode, kindKey ? uiEl('span', { cls: 'kv-kind', k: kindKey }) : null), valueNode), buttons);
+  }
+  function secretRow(key, labelNode, labelParam, kindKey, value, showSpec, hideSpec) {
+    const holder = uiEl('span', { cls: 'kv-value' });
+    const eye = uiEl('button', { type: 'button', cls: 'icon-btn', 'aria-pressed': 'false' });
+    const paint = () => {
+      const shown = revealed.has(key);
+      holder.replaceChildren(shown
+        ? uiEl('span', { cls: 'mono', text: value })
+        : uiEl('span', { cls: 'mask mono', text: TR_MASK, ka: { 'aria-label': ['detail.maskedAria', { label: labelParam }] } }));
+      eye.setAttribute('aria-pressed', shown ? 'true' : 'false');
+      const spec = shown ? hideSpec : showSpec;
+      uiSetAttr(eye, 'aria-label', spec[0], spec[1]);
+      eye.replaceChildren(uiIcon(shown ? 'eyeoff' : 'eye'));
+    };
+    eye.addEventListener('click', () => {
+      if (revealed.has(key)) revealed.delete(key);
+      else revealed.add(key);
+      paint();
+    });
+    paint();
+    return plainRow(labelNode, kindKey, holder, eye);
+  }
+
+  function itemView(m, it) {
+    const cat = it.categoryId ? m.categories.find((c) => c.id === it.categoryId) : null;
+    const head = uiEl(
+      'div',
+      { cls: 'detail-head' },
+      uiEl('span', { cls: 'logo logo--lg ' + monogramClass(it.title), 'aria-hidden': 'true', text: monogramOf(it.title) }),
+      uiEl(
+        'div',
+        null,
+        uiEl('h2', it.title === '' ? { cls: 'page-title', k: 'list.untitled', tabindex: '-1' } : { cls: 'page-title', text: it.title, tabindex: '-1' }),
+        cat ? uiEl('p', { text: cat.name }) : null,
+        it.domain ? uiEl('p', { cls: 'meta', text: it.domain }) : null,
+        uiEl('p', { cls: 'meta' }, trSub(it, now())),
+      ),
+    );
+    const rows = [];
+    if (it.username !== '') rows.push(plainRow(uiEl('span', { k: 'detail.username' }), null, uiEl('span', { cls: 'kv-value', text: it.username })));
+    if (it.password !== '') rows.push(secretRow('pw', uiEl('span', { k: 'detail.password' }), { $t: 'detail.password' }, null, it.password, ['common.show'], ['common.hide']));
+    if (it.url !== '') rows.push(plainRow(uiEl('span', { k: 'detail.website' }), null, uiEl('span', { cls: 'kv-value', text: it.url })));
+    const customs = it.customFields.map((f) => {
+      const kindKey = TR_KIND_KEYS[f.kind];
+      const labelParam = f.label === '' ? { $t: kindKey } : f.label;
+      const labelNode = f.label === '' ? uiEl('span', { k: kindKey }) : uiEl('span', { text: f.label });
+      if (f.kind === 'text') return plainRow(labelNode, null, uiEl('span', { cls: 'kv-value', text: f.value }));
+      return secretRow(f.id, labelNode, labelParam, kindKey, f.value, ['detail.showField', { label: labelParam }], ['detail.hideField', { label: labelParam }]);
+    });
+    const notes = it.notes !== '' ? [uiEl('p', { cls: 'group-title', k: 'detail.notesTitle' }), uiEl('div', { cls: 'card' }, uiEl('p', { cls: 'notes', text: it.notes }))] : [];
+
+    const restore = uiEl(
+      'button',
+      { type: 'button', cls: 'btn btn--primary trash-restore', on: { click: () => run((mm, env) => restoreItem(mm, it.id, { now: env.now }), () => finish('trash.restored')) } },
+      uiIcon('refresh'),
+      uiEl('span', { k: 'trash.restore' }),
+    );
+    const purge = uiEl('button', { type: 'button', cls: 'btn btn--danger', on: { click: () => { status = null; openPurge(it); } } }, uiIcon('trash'), uiEl('span', { k: 'trash.purge' }));
+    const box = panel && panel.kind === 'purge' ? panel.node : null;
+    return [
+      uiEl('p', { cls: 'hint', k: 'trash.readOnly' }),
+      head,
+      rows.length ? uiEl('ul', { cls: 'kv' }, rows) : null,
+      customs.length ? [uiEl('p', { cls: 'group-title', k: 'detail.customTitle' }), uiEl('ul', { cls: 'kv' }, customs)] : null,
+      notes,
+      box ? null : uiEl('div', { cls: 'btn-row' }, restore, purge),
+      box,
+    ];
+  }
+
+  function openPurge(it) {
+    confirmBox('purge', 'trash.purgeTitle', 'trash.purgeText', { title: it.title }, 'trash.purgeYes', () => run((mm, env) => purgeItem(mm, it.id, { now: env.now }), () => finish('trash.purged')));
+    render();
+  }
+
+  // ---- the list ----
+  function row(it) {
+    return uiEl(
+      'li',
+      null,
+      uiEl(
+        'button',
+        { type: 'button', cls: 'row', 'data-id': it.id, on: { click: () => { openId = it.id; panel = null; status = null; revealed.clear(); render(); uiFocus(body.querySelector('h2.page-title')); } } },
+        uiEl('span', { cls: 'logo ' + monogramClass(it.title), 'aria-hidden': 'true', text: monogramOf(it.title) }),
+        uiEl('span', { cls: 'row-main' }, it.title === '' ? uiEl('span', { cls: 'row-title', k: 'list.untitled' }) : uiEl('span', { cls: 'row-title', text: it.title }), trSub(it, now())),
+        uiIcon('chevr', 'ic-end'),
+      ),
+    );
+  }
+
+  function openEmpty(ids) {
+    const count = ids.length;
+    confirmBox('empty', 'trash.emptyConfirmTitle', 'trash.emptyConfirmText', { count: { $n: count } }, 'trash.emptyConfirmYes', () => {
+      let removed = 0;
+      run((mm, env) => { const r = emptyTrash(mm, { now: env.now, ids }); removed = r.removed; return r.model; }, () => finish('trash.emptied', { count: { $n: removed } }));
+    });
+    render();
+  }
+
+  function listView(items) {
+    if (items.length === 0) {
+      return [uiEl('div', { cls: 'empty' }, uiIcon('trash', 'ic--lg'), uiEl('h2', { cls: 'empty-title', k: 'trash.emptyTitle' }), uiEl('p', { k: 'trash.emptyText', kp: { days: { $n: TRASH_DAYS } } }))];
+    }
+    const emptyBtn = uiEl('button', { type: 'button', cls: 'btn btn--danger trash-empty-btn', on: { click: () => { status = null; openEmpty(items.map((i) => i.id)); } } }, uiIcon('trash'), uiEl('span', { k: 'trash.emptyBtn', kp: { count: { $n: items.length } } }));
+    const box = panel && panel.kind === 'empty' ? panel.node : null;
+    return [
+      uiEl('p', { cls: 'lead', k: 'trash.lead', kp: { days: { $n: TRASH_DAYS } } }),
+      uiEl('section', { cls: 'card' }, uiEl('ul', { ka: { 'aria-label': 'trash.listLabel' } }, items.map(row))),
+      box ? null : uiEl('div', { cls: 'btn-row' }, emptyBtn),
+      box,
+    ];
+  }
+
+  function render() {
+    const m = model();
+    if (!m) return;
+    const items = trashedItems(m).sort((a, b) => b.deletedAt - a.deletedAt || a.title.localeCompare(b.title));
+    let current = null;
+    if (openId !== null) {
+      current = items.find((i) => i.id === openId) || null;
+      if (!current) {
+        // The item was restored or deleted for good in another tab: back to the list, and say so unless this tab just did it.
+        openId = null;
+        panel = null;
+        revealed.clear();
+        if (status === null) status = { gone: true, code: null };
+      }
+    }
+    if (panel && panel.kind === 'empty' && items.length === 0) panel = null;
+    const hadFocus = body.contains(document.activeElement);
+    const keep = hadFocus && document.activeElement.tagName === 'BUTTON' ? [...body.querySelectorAll('button')].indexOf(document.activeElement) : -1;
+    uiSetAttr(back, 'aria-label', openId !== null ? 'trash.itemBack' : 'trash.back');
+    body.replaceChildren(...[banner(), ...(current ? itemView(m, current) : listView(items))].flat().filter(Boolean));
+    paintBusy();
+    if (hadFocus && !body.contains(document.activeElement) && keep >= 0) {
+      const b = body.querySelectorAll('button')[keep];
+      if (b) b.focus();
+      else uiFocus(title);
+    }
+  }
+
+  render();
+  return {
+    root,
+    title,
+    /** The model changed (this tab or another) or the language did: redraw. */
+    refresh() { if (alive) render(); },
+    /** Always opens on the list. */
+    reset() {
+      openId = null;
+      panel = null;
+      status = null;
+      revealed.clear();
+      if (alive) render();
+    },
+    focus() { uiFocus(title); },
+    destroy() { alive = false; },
+  };
+}
+
 // ===== src/ui/shell.js =====
 // The app frame shown while the vault is open: sidebar (wide screens) or bottom tabs (narrow screens), the item
 // list with its detail / form pane, password health, the password generator and the settings page.
@@ -7827,9 +8361,16 @@ function catView(app) {
 
 
 
+
+
 const SH_TABS = ['list', 'gen', 'health', 'settings'];
 const SH_THEMES = [['light', 'sun', 'theme.light'], ['dark', 'moon', 'theme.dark']];
 const SH_LANGS = [['vi', 'lang.vi'], ['en', 'lang.en'], ['zh-CN', 'lang.zh']];
+
+/** True when the vault has a live (not trashed) item with this id. */
+function isLive(model, id) {
+  return model.items.some((i) => i.id === id && !isTrashed(i));
+}
 
 function shNavButton(icon, key, onClick, extra) {
   return uiEl('button', { type: 'button', on: { click: onClick } }, uiIcon(icon), uiEl('span', { k: key }), extra);
@@ -8130,7 +8671,7 @@ function shShellView(ctx) {
     closeForm() {
       destroyForm();
       const model = session.getModel();
-      if (ui.selectedId && model && model.items.some((i) => i.id === ui.selectedId)) {
+      if (ui.selectedId && model && isLive(model, ui.selectedId)) {
         ui.mode = 'detail';
         detail.show(ui.selectedId);
         host.replaceChildren(detail.root);
@@ -8164,6 +8705,18 @@ function shShellView(ctx) {
       if (!app.canLeaveForm()) return;
       settings.show(next);
       setTab('settings');
+    },
+    /** The Trash screen (deleted items, restore, delete for good). */
+    openTrash() {
+      if (!app.canLeaveForm()) return;
+      mountTrash();
+      trash.reset();
+      setTab('trash');
+      trash.focus();
+    },
+    closeTrash() {
+      setTab('list');
+      uiFocus(list.title);
     },
     /** The "Manage categories" page (Settings). The filter menu of the list opens it from here. */
     openCategoryManager() {
@@ -8210,7 +8763,7 @@ function shShellView(ctx) {
     restoreDraft(draft) {
       const model = session.getModel();
       const f = draft.fields;
-      const item = draft.mode === 'edit' && model ? model.items.find((i) => i.id === draft.itemId) || null : null;
+      const item = draft.mode === 'edit' && model && isLive(model, draft.itemId) ? model.items.find((i) => i.id === draft.itemId) : null;
       app.openForm(item, { initial: f, showPassword: true });
     },
     /** From the health screen: show one item in the list view. */
@@ -8242,6 +8795,19 @@ function shShellView(ctx) {
   const list = lsView(app);
   const detail = dtView(app);
   const health = hlView(app);
+  // The Trash screen exists in the page only while it is open (nothing of it is left in the DOM otherwise).
+  let trash = null;
+  function mountTrash() {
+    if (trash) return;
+    trash = trView(app);
+    shell.append(trash.root);
+  }
+  function unmountTrash() {
+    if (!trash) return;
+    trash.destroy();
+    trash.root.remove();
+    trash = null;
+  }
   const host = uiEl('div', { cls: 'host' });
   const settings = shSettingsPane(ctx, app);
   const panes = { list: list.root, gen: shGeneratorPane(ctx, app), health: health.root, settings: settings.root };
@@ -8256,19 +8822,23 @@ function shShellView(ctx) {
     panes.list.hidden = !inList;
     host.hidden = !inList;
     for (const tab of SH_TABS) if (tab !== 'list') panes[tab].hidden = tab !== ui.tab;
+    if (trash) trash.root.hidden = ui.tab !== 'trash';
   }
 
   function setTab(name) {
     if (name !== 'list') list.exitSelect(); // the select mode belongs to the list screen
+    if (name !== 'trash') unmountTrash();
     ui.tab = name;
     layout();
     paintNav();
     if (name === 'health') health.refresh();
+    if (name === 'trash' && trash) trash.refresh();
   }
 
   navButtons.all = shNavButton('all', 'nav.all', () => app.setFilter({ kind: 'all', id: null }), uiEl('span', { cls: 'nav-count', k: 'main.count', kp: { count: { $n: 0 } } }));
   navButtons.fav = shNavButton('star', 'nav.fav', () => app.setFilter({ kind: 'fav', id: null }), uiEl('span', { cls: 'nav-count', k: 'nav.count', kp: { count: { $n: 0 } } }));
   const navCats = uiEl('div', { cls: 'nav-cats' });
+  navButtons.trash = shNavButton('trash', 'nav.trash', () => app.openTrash(), uiEl('span', { cls: 'nav-count', k: 'nav.count', kp: { count: { $n: 0 } } }));
   navButtons.manage = shNavButton('folder', 'filter.manageShort', () => app.openCategoryManager());
   navButtons.health = shNavButton('health', 'nav.health', () => setTab('health'));
   navButtons.gen = shNavButton('key', 'nav.gen', () => setTab('gen'));
@@ -8281,6 +8851,7 @@ function shShellView(ctx) {
     uiEl('p', { cls: 'nav-title', k: 'nav.groupVault' }),
     navButtons.all,
     navButtons.fav,
+    navButtons.trash,
     uiEl('p', { cls: 'nav-title', k: 'nav.groupCats' }),
     navCats,
     navButtons.manage,
@@ -8309,13 +8880,15 @@ function shShellView(ctx) {
     const inList = ui.tab === 'list';
     setCurrent(navButtons.all, inList && ui.filter.kind === 'all');
     setCurrent(navButtons.fav, inList && ui.filter.kind === 'fav');
-    for (const tab of ['health', 'gen', 'settings']) setCurrent(navButtons[tab], ui.tab === tab);
-    for (const tab of SH_TABS) setCurrent(tabButtons[tab], ui.tab === tab);
+    for (const tab of ['health', 'gen', 'settings', 'trash']) setCurrent(navButtons[tab], ui.tab === tab);
+    for (const tab of SH_TABS) setCurrent(tabButtons[tab], ui.tab === tab || (tab === 'list' && ui.tab === 'trash')); // the Trash belongs to the Vault tab
     if (!model) return;
-    uiSetText(navButtons.all.querySelector('.nav-count'), 'main.count', { count: { $n: model.items.length } });
-    uiSetText(navButtons.fav.querySelector('.nav-count'), 'nav.count', { count: { $n: model.items.filter((i) => i.favorite).length } });
+    const live = liveItems(model); // items in the trash are in no count except the Trash's own
+    uiSetText(navButtons.all.querySelector('.nav-count'), 'main.count', { count: { $n: live.length } });
+    uiSetText(navButtons.fav.querySelector('.nav-count'), 'nav.count', { count: { $n: live.filter((i) => i.favorite).length } });
+    uiSetText(navButtons.trash.querySelector('.nav-count'), 'nav.count', { count: { $n: trashedItems(model).length } });
     const counts = new Map();
-    for (const it of model.items) if (it.categoryId) counts.set(it.categoryId, (counts.get(it.categoryId) || 0) + 1);
+    for (const it of live) if (it.categoryId) counts.set(it.categoryId, (counts.get(it.categoryId) || 0) + 1);
     uiKeepFocus(navCats, () => navCats.replaceChildren(...model.categories.map((c) => {
       const btn = uiEl(
         'button',
@@ -8334,14 +8907,14 @@ function shShellView(ctx) {
     const model = session.getModel();
     const rev = session.getStatus().rev;
     if (!model || rev === null) return null;
-    return backupReminder({ backup: model.backup, rev, itemCount: model.items.length, now: ctx.now(), masterChanged: ctx.transfer.isMasterChanged(), maxAgeDays: ctx.maxAgeDays });
+    return backupReminder({ backup: model.backup, rev, itemCount: liveItems(model).length, now: ctx.now(), masterChanged: ctx.transfer.isMasterChanged(), maxAgeDays: ctx.maxAgeDays });
   }
   function updateReminder() {
     if (!alive) return;
     const reason = currentReminder();
     const model = session.getModel();
     if (!reason || reason === ctx.reminder.snoozed || !model) notices.setReminder(null);
-    else notices.setReminder({ reason, count: model.items.length, days: ctx.maxAgeDays });
+    else notices.setReminder({ reason, count: liveItems(model).length, days: ctx.maxAgeDays });
   }
   const offTransfer = ctx.transfer.onChange(updateReminder);
 
@@ -8364,9 +8937,10 @@ function shShellView(ctx) {
     list.refresh();
     paintNav();
     if (ui.tab === 'health') health.refresh();
+    if (trash) trash.refresh();
     if (ui.mode === 'detail') {
       const model = session.getModel();
-      if (model && model.items.some((i) => i.id === ui.selectedId)) detail.refresh();
+      if (model && isLive(model, ui.selectedId)) detail.refresh();
       else showNothing();
     }
     if (form) form.onModel();
@@ -8380,6 +8954,7 @@ function shShellView(ctx) {
     paintNav();
     detail.refresh();
     if (ui.tab === 'health') health.refresh();
+    if (trash) trash.refresh();
   });
 
   list.refresh();
@@ -8396,6 +8971,13 @@ function shShellView(ctx) {
   else if (tr.getPendingFile() && tr.getPendingFile().purpose === 'import') initialPage = 'backupIn';
   if (initialPage) app.openSettings(initialPage);
   updateReminder();
+
+  // After an unlock: items that have been in the trash for more than 30 days are removed, in one commit.
+  // Nothing is committed when none is due; a failure is ignored (the next unlock tries again).
+  const startModel = session.getModel();
+  if (startModel && purgeExpiredTrash(startModel, { now: ctx.now() }).removed > 0) {
+    session.commit((m, env) => purgeExpiredTrash(m, { now: env.now }).model).catch(() => {});
+  }
 
   // After an unlock: a change that could not be saved while the vault was locked, and a draft that survived the lock.
   const failure = session.consumeCommitFailure();
@@ -8420,6 +9002,7 @@ function shShellView(ctx) {
       settings.destroy();
       unsubscribe();
       auditor.dispose();
+      unmountTrash();
       destroyForm();
       notices.destroy();
     },
