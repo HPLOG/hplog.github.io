@@ -2,7 +2,7 @@
 <html lang="vi">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-+K/hTvM6AWYfIZ/KDdNcTP/aIkZBWZzUByp7TTNUymg='; style-src 'sha256-OI/Lc2BENVgwSBsE82NAGj6NsUcNdDEWC4RpWY2hazw='; img-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; require-trusted-types-for 'script'; trusted-types vault-sw; worker-src 'self'; manifest-src 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-7LzUKPXY7ugFvR9uwtuO3YJg9Vg3Y2HshMOy2isPRaA='; style-src 'sha256-OI/Lc2BENVgwSBsE82NAGj6NsUcNdDEWC4RpWY2hazw='; img-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; require-trusted-types-for 'script'; trusted-types vault-sw; worker-src 'self'; manifest-src 'self'">
 <meta name="theme-color" media="(prefers-color-scheme: light)" content="#E9F0FB">
 <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0A1424">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -708,9 +708,16 @@ function writeUint64BE(bytes, off, value) {
 }
 
 // ===== src/container.js =====
-// Binary container format (plan section 3). Every pre-KDF check lives in parseContainer.
-// Layout, big-endian: magic(4) version(1) type(1) kdfId(1) cipherId(1) iterations(4) salt(16)
+// Binary container format (plan section 3; phase 2 design, P2). Every pre-KDF check lives in parseContainer.
+// Version 1, big-endian: magic(4) version(1) type(1) kdfId(1) cipherId(1) iterations(4) salt(16)
 // iv(12) vaultId(16) rev(8) createdAt(8) ctLen(4) = 76 header bytes, then ciphertext + 16-byte tag.
+// Version 2: magic(4) version(1)=2 type(1) cipherId(1) slotCount(1) vaultId(16) keyEpoch(16) rev(8) createdAt(8)
+// slots iv(12) ctLen(4), then ciphertext + tag. The body is encrypted with a random data key (DEK); each slot wraps
+// that DEK for one way of unlocking. Slot: slotType(1) kdfId(1) len(2) body.
+//   PASSWORD (1): kdfParams(12) salt(16) wrapIv(12) wrappedDEK(48). kdfId 1 = PBKDF2-SHA256, params = iterations(4) + 8 zero bytes.
+//   PRF (2): credIdLen(1) credId(1..255) prfSalt(32) wrapIv(12) wrappedDEK(48). kdfId 1 = HKDF-SHA256 of the PRF output.
+// The whole header including every slot is the AAD of the body. Readers accept versions 1 and 2 forever.
+// Later parts add kdfId 2 (Argon2id: params m,t,p) and container types 5 and 6 without a version bump.
 
 
 const HEADER_LEN = 76;
@@ -722,6 +729,18 @@ const MAX_CT_BYTES = 16 * 1024 * 1024 + 16;
 
 const CNT_MAGIC = [0x56, 0x4c, 0x54, 0x32]; // "VLT2"
 const CNT_VERSION = 1;
+const CNT_VERSION_2 = 2;
+const SLOT_TYPE = Object.freeze({ PASSWORD: 1, PRF: 2 });
+const MAX_SLOTS = 4;
+const MAX_HEADER_V2 = 2048;
+const WRAPPED_DEK_LEN = 48; // 32-byte data key + 16-byte GCM tag
+const CNT_V2_FIXED = 56; // magic..createdAt, before the slots
+const CNT_V2_TAIL = 16; // iv(12) + ctLen(4), after the slots
+const CNT_SLOT_HEAD = 4;
+const CNT_PW_BODY = 12 + 16 + 12 + WRAPPED_DEK_LEN; // params, salt, wrapIv, wrapped
+const CNT_PRF_FIXED = 1 + 32 + 12 + WRAPPED_DEK_LEN; // credIdLen, prfSalt, wrapIv, wrapped (credId sits between the first two)
+const CNT_KDF_PRF_HKDF = 1;
+const CNT_ALL_TYPES = Object.values(CONTAINER_TYPE);
 const CNT_KDF_PBKDF2_SHA256 = 1;
 const CNT_CIPHER_AES_256_GCM = 1;
 const CNT_TAG_LEN = 16;
@@ -743,6 +762,9 @@ const CNT_MESSAGES = Object.freeze({
   BAD_REV: 'Invalid revision',
   BAD_CREATED_AT: 'Invalid creation time',
   BAD_FIELD: 'Invalid header field',
+  BAD_SLOTS: 'Invalid key slot list',
+  BAD_SLOT: 'Invalid key slot',
+  HEADER_TOO_LARGE: 'Header is too large',
   SECRET_EMPTY: 'Secret is empty',
   SECRET_TOO_LONG: 'Secret is too long',
   SECRET_INVALID: 'Secret is not valid text',
@@ -808,6 +830,7 @@ function parseContainer(bytes, opts = {}) {
   if (bytes.length > MAX_FILE_BYTES) throw new ContainerError('FILE_TOO_LARGE');
   if (bytes.length < HEADER_LEN + CNT_TAG_LEN) throw new ContainerError('TOO_SHORT');
   for (let i = 0; i < 4; i += 1) if (bytes[i] !== CNT_MAGIC[i]) throw new ContainerError('BAD_MAGIC');
+  if (bytes[4] === CNT_VERSION_2) return cntParseV2(bytes, allowed);
   if (bytes[4] !== CNT_VERSION) throw new ContainerError('BAD_VERSION');
   const type = bytes[5];
   if (!Object.values(CONTAINER_TYPE).includes(type) || !allowed.includes(type)) throw new ContainerError('BAD_TYPE');
@@ -832,6 +855,7 @@ function parseContainer(bytes, opts = {}) {
   }
   return {
     version: bytes[4],
+    masterId: bytes.slice(12, 28), // what identifies "the same master": the salt in version 1, the key epoch in version 2
     type,
     kdfId: bytes[6],
     cipherId: bytes[7],
@@ -847,6 +871,203 @@ function parseContainer(bytes, opts = {}) {
   };
 }
 
+/* ------------------------------------------------------------------ version 2 */
+
+/** Encodes a PASSWORD slot. params: {iterations}; wrapIv 12 bytes; wrapped 48 bytes. */
+function encodePasswordSlot(f) {
+  const x = f || {};
+  if (!cntSmallUint(x.iterations, 0xffffffff) || x.iterations < MIN_ITERATIONS || x.iterations > MAX_ITERATIONS) throw new ContainerError('BAD_ITERATIONS');
+  if (!cntIsBytes(x.salt, 16) || !cntIsBytes(x.wrapIv, 12) || !cntIsBytes(x.wrapped, WRAPPED_DEK_LEN)) throw new ContainerError('BAD_SLOT');
+  const out = new Uint8Array(CNT_SLOT_HEAD + CNT_PW_BODY);
+  out[0] = SLOT_TYPE.PASSWORD;
+  out[1] = CNT_KDF_PBKDF2_SHA256;
+  out[2] = (CNT_PW_BODY >> 8) & 255;
+  out[3] = CNT_PW_BODY & 255;
+  writeUint32BE(out, 4, x.iterations); // params bytes 4..8 = iterations, 8..16 stay zero (reserved for Argon2 t and p)
+  out.set(x.salt, 16);
+  out.set(x.wrapIv, 32);
+  out.set(x.wrapped, 44);
+  return out;
+}
+
+/** Encodes a PRF slot. credId 1..255 bytes; prfSalt 32; wrapIv 12; wrapped 48. */
+function encodePrfSlot(f) {
+  const x = f || {};
+  if (!(x.credId instanceof Uint8Array) || x.credId.length < 1 || x.credId.length > 255) throw new ContainerError('BAD_SLOT');
+  if (!cntIsBytes(x.prfSalt, 32) || !cntIsBytes(x.wrapIv, 12) || !cntIsBytes(x.wrapped, WRAPPED_DEK_LEN)) throw new ContainerError('BAD_SLOT');
+  const bodyLen = CNT_PRF_FIXED + x.credId.length;
+  const out = new Uint8Array(CNT_SLOT_HEAD + bodyLen);
+  out[0] = SLOT_TYPE.PRF;
+  out[1] = CNT_KDF_PRF_HKDF;
+  out[2] = (bodyLen >> 8) & 255;
+  out[3] = bodyLen & 255;
+  out[4] = x.credId.length;
+  out.set(x.credId, 5);
+  let o = 5 + x.credId.length;
+  out.set(x.prfSalt, o);
+  o += 32;
+  out.set(x.wrapIv, o);
+  o += 12;
+  out.set(x.wrapped, o);
+  return out;
+}
+
+/** Reads one slot at `off`; every length and range is checked here. Returns the parsed slot and the offset after it. */
+function cntReadSlot(bytes, off, end) {
+  if (off + CNT_SLOT_HEAD > end) throw new ContainerError('BAD_SLOT');
+  const slotType = bytes[off];
+  const kdfId = bytes[off + 1];
+  const len = (bytes[off + 2] << 8) | bytes[off + 3];
+  const bodyStart = off + CNT_SLOT_HEAD;
+  if (bodyStart + len > end) throw new ContainerError('BAD_SLOT');
+  const raw = bytes.slice(off, bodyStart + len);
+  if (slotType === SLOT_TYPE.PASSWORD) {
+    if (kdfId !== CNT_KDF_PBKDF2_SHA256) throw new ContainerError('BAD_KDF');
+    if (len !== CNT_PW_BODY) throw new ContainerError('BAD_SLOT');
+    const iterations = readUint32BE(bytes, bodyStart);
+    if (iterations < MIN_ITERATIONS || iterations > MAX_ITERATIONS) throw new ContainerError('BAD_ITERATIONS');
+    for (let i = 4; i < 12; i += 1) if (bytes[bodyStart + i] !== 0) throw new ContainerError('BAD_SLOT');
+    return {
+      next: bodyStart + len,
+      slot: {
+        slotType, kdfId, iterations, raw,
+        salt: bytes.slice(bodyStart + 12, bodyStart + 28),
+        wrapIv: bytes.slice(bodyStart + 28, bodyStart + 40),
+        wrapped: bytes.slice(bodyStart + 40, bodyStart + 40 + WRAPPED_DEK_LEN),
+        descriptor: concatBytes(Uint8Array.of(slotType, kdfId), bytes.slice(bodyStart, bodyStart + 28)),
+      },
+    };
+  }
+  if (slotType === SLOT_TYPE.PRF) {
+    if (kdfId !== CNT_KDF_PRF_HKDF) throw new ContainerError('BAD_KDF');
+    if (len < CNT_PRF_FIXED + 1) throw new ContainerError('BAD_SLOT');
+    const credLen = bytes[bodyStart];
+    if (credLen < 1 || len !== CNT_PRF_FIXED + credLen) throw new ContainerError('BAD_SLOT');
+    const credEnd = bodyStart + 1 + credLen;
+    return {
+      next: bodyStart + len,
+      slot: {
+        slotType, kdfId, raw,
+        credId: bytes.slice(bodyStart + 1, credEnd),
+        prfSalt: bytes.slice(credEnd, credEnd + 32),
+        wrapIv: bytes.slice(credEnd + 32, credEnd + 44),
+        wrapped: bytes.slice(credEnd + 44, credEnd + 44 + WRAPPED_DEK_LEN),
+        descriptor: concatBytes(Uint8Array.of(slotType, kdfId), bytes.slice(bodyStart, credEnd + 32)),
+      },
+    };
+  }
+  throw new ContainerError('BAD_SLOT');
+}
+
+/** Header part of a version 2 container (no ciphertext length check). Used by the parser and by the encoder. */
+function cntReadHeaderV2(bytes, allowed) {
+  if (bytes.length < CNT_V2_FIXED + CNT_SLOT_HEAD + CNT_V2_TAIL) throw new ContainerError('TOO_SHORT');
+  const type = bytes[5];
+  if (!CNT_ALL_TYPES.includes(type) || !allowed.includes(type)) throw new ContainerError('BAD_TYPE');
+  if (bytes[6] !== CNT_CIPHER_AES_256_GCM) throw new ContainerError('BAD_CIPHER');
+  const slotCount = bytes[7];
+  if (slotCount < 1 || slotCount > MAX_SLOTS) throw new ContainerError('BAD_SLOTS');
+  const limit = Math.min(bytes.length, MAX_HEADER_V2) - CNT_V2_TAIL;
+  const slots = [];
+  let off = CNT_V2_FIXED;
+  for (let i = 0; i < slotCount; i += 1) {
+    const r = cntReadSlot(bytes, off, limit);
+    slots.push(r.slot);
+    off = r.next;
+  }
+  const headerLen = off + CNT_V2_TAIL;
+  if (headerLen > MAX_HEADER_V2) throw new ContainerError('HEADER_TOO_LARGE');
+  if (bytes.length < headerLen) throw new ContainerError('TOO_SHORT');
+  // Slot set rules: PASSWORD first and only once; PRF slots only in the local vault; credential ids are distinct.
+  if (slots[0].slotType !== SLOT_TYPE.PASSWORD) throw new ContainerError('BAD_SLOTS');
+  for (let i = 1; i < slots.length; i += 1) {
+    if (slots[i].slotType !== SLOT_TYPE.PRF || type !== CONTAINER_TYPE.LOCAL) throw new ContainerError('BAD_SLOTS');
+    for (let j = 1; j < i; j += 1) if (equalBytes(slots[i].credId, slots[j].credId)) throw new ContainerError('BAD_SLOTS');
+  }
+  const ctLen = readUint32BE(bytes, headerLen - 4);
+  if (ctLen < CNT_TAG_LEN || ctLen > MAX_CT_BYTES) throw new ContainerError('BAD_CT_LEN');
+  let rev;
+  let createdAt;
+  try {
+    rev = readUint64BE(bytes, 40);
+  } catch {
+    throw new ContainerError('BAD_REV');
+  }
+  try {
+    createdAt = readUint64BE(bytes, 48);
+  } catch {
+    throw new ContainerError('BAD_CREATED_AT');
+  }
+  return { type, slots, headerLen, ctLen, rev, createdAt };
+}
+
+function cntParseV2(bytes, allowed) {
+  const h = cntReadHeaderV2(bytes, allowed);
+  if (bytes.length !== h.headerLen + h.ctLen) throw new ContainerError('BAD_LENGTH');
+  const pw = h.slots[0];
+  return {
+    version: CNT_VERSION_2,
+    type: h.type,
+    kdfId: pw.kdfId,
+    cipherId: bytes[6],
+    iterations: pw.iterations,
+    salt: pw.salt,
+    masterId: bytes.slice(24, 40),
+    vaultId: bytes.slice(8, 24),
+    keyEpoch: bytes.slice(24, 40),
+    rev: h.rev,
+    createdAt: h.createdAt,
+    slots: h.slots,
+    iv: bytes.slice(h.headerLen - CNT_V2_TAIL, h.headerLen - 4),
+    ctLen: h.ctLen,
+    header: bytes.slice(0, h.headerLen),
+    ciphertext: bytes.slice(h.headerLen),
+  };
+}
+
+/**
+ * Builds a version 2 header from already encoded slots (encodePasswordSlot / encodePrfSlot). The result is checked by the
+ * same reader that parses files, so a header we write is always one we accept.
+ * @param {{type:number, vaultId:Uint8Array, keyEpoch:Uint8Array, rev:number, createdAt:number, slots:Uint8Array[], iv:Uint8Array, ctLen:number}} fields
+ */
+function encodeHeaderV2(fields) {
+  const f = fields || {};
+  if (!CNT_ALL_TYPES.includes(f.type)) throw new ContainerError('BAD_TYPE');
+  if (!cntIsBytes(f.vaultId, 16) || !cntIsBytes(f.keyEpoch, 16) || !cntIsBytes(f.iv, 12)) throw new ContainerError('BAD_FIELD');
+  if (!cntSmallUint(f.rev, Number.MAX_SAFE_INTEGER)) throw new ContainerError('BAD_REV');
+  if (!cntSmallUint(f.createdAt, Number.MAX_SAFE_INTEGER)) throw new ContainerError('BAD_CREATED_AT');
+  if (!cntSmallUint(f.ctLen, MAX_CT_BYTES) || f.ctLen < CNT_TAG_LEN) throw new ContainerError('BAD_CT_LEN');
+  if (!Array.isArray(f.slots) || f.slots.length < 1 || f.slots.length > MAX_SLOTS || !f.slots.every((x) => x instanceof Uint8Array)) throw new ContainerError('BAD_SLOTS');
+  const slotsLen = f.slots.reduce((n, x) => n + x.length, 0);
+  const headerLen = CNT_V2_FIXED + slotsLen + CNT_V2_TAIL;
+  if (headerLen > MAX_HEADER_V2) throw new ContainerError('HEADER_TOO_LARGE');
+  const h = new Uint8Array(headerLen);
+  h.set(CNT_MAGIC, 0);
+  h[4] = CNT_VERSION_2;
+  h[5] = f.type;
+  h[6] = CNT_CIPHER_AES_256_GCM;
+  h[7] = f.slots.length;
+  h.set(f.vaultId, 8);
+  h.set(f.keyEpoch, 24);
+  writeUint64BE(h, 40, f.rev);
+  writeUint64BE(h, 48, f.createdAt);
+  let off = CNT_V2_FIXED;
+  for (const x of f.slots) {
+    h.set(x, off);
+    off += x.length;
+  }
+  h.set(f.iv, off);
+  writeUint32BE(h, off + 12, f.ctLen);
+  cntReadHeaderV2(h, CNT_ALL_TYPES);
+  return h;
+}
+
+/** True when both parsed containers carry the same master identity: same version and salt (v1) or key epoch (v2), same vault. */
+function sameMaster(a, b) {
+  if (a.version !== b.version || !equalBytes(a.vaultId, b.vaultId) || !equalBytes(a.masterId, b.masterId)) return false;
+  return a.version === 2 || a.iterations === b.iterations;
+}
+
 // ===== src/store.js =====
 // IndexedDB storage (plan sections 2, 3, 5g). Holds only ciphertext containers plus the unlock guard.
 // Every write resolves after the transaction's `oncomplete`. No crypto is awaited inside a transaction
@@ -859,6 +1080,7 @@ const STO_GUARD = 'guard';
 const STO_DRAFT = 'draft';
 const STO_VAULT_KEY = 'current';
 const STO_GUARD_KEY = 'unlock';
+const STO_PRF_KEY = 'prf'; // fingerprint unlock bookkeeping: failures in a row, last master entry (advisory, like the guard)
 const STO_HWM_KEY = STORAGE_PREFIX + 'hwm';
 const STO_DELETE_TIMEOUT_MS = 5000;
 const STO_MAX_BACKOFF_S = 900;
@@ -1005,6 +1227,7 @@ function stoMake(db) {
           }
           const sameVault = head.vaultId.length === next.vaultId.length && head.vaultId.every((b, i) => b === next.vaultId[i]);
           if (head.rev !== expectedRev || !sameVault) { abortWith('CONFLICT'); return; }
+          if (head.version > next.version) { abortWith('MASTER_CHANGED'); return; } // never write a version 1 file over a version 2 one
           st.put(buf, STO_VAULT_KEY);
           if (draftBuf) tx.objectStore(STO_DRAFT).put(draftBuf, STO_VAULT_KEY);
           else if (draft === null) tx.objectStore(STO_DRAFT).delete(STO_VAULT_KEY);
@@ -1062,6 +1285,40 @@ function stoMake(db) {
       });
     }),
 
+    /** Fingerprint bookkeeping: {failCount, lastMasterAt}. Missing or hostile values read as 0. */
+    getPrfState: guarded(() => stoRun(db, [STO_GUARD], 'readonly', (tx, set) => {
+      stoGet(tx.objectStore(STO_GUARD), STO_PRF_KEY, (v) => {
+        const g = v && typeof v === 'object' ? v : {};
+        set({ failCount: stoNonNegInt(g.failCount), lastMasterAt: stoNonNegInt(g.lastMasterAt) });
+      });
+    })),
+
+    /** One more fingerprint failure in a row (a refused or failed ceremony, a slot that did not open). */
+    notePrfFailure: guarded(() => stoRun(db, [STO_GUARD], 'readwrite', (tx, set) => {
+      const st = tx.objectStore(STO_GUARD);
+      stoGet(st, STO_PRF_KEY, (v) => {
+        const g = v && typeof v === 'object' ? v : {};
+        const rec = { failCount: stoNonNegInt(g.failCount) + 1, lastMasterAt: stoNonNegInt(g.lastMasterAt) };
+        st.put(rec, STO_PRF_KEY);
+        set(rec);
+      });
+    })),
+
+    /** The master was typed and accepted at `now`: the 30-day clock restarts and the failure streak ends. */
+    markMasterEntry: guarded((now) => {
+      if (!Number.isSafeInteger(now) || now < 0) throw new StoreError('BAD_INPUT');
+      return stoRun(db, [STO_GUARD], 'readwrite', (tx) => { tx.objectStore(STO_GUARD).put({ failCount: 0, lastMasterAt: now }, STO_PRF_KEY); });
+    }),
+
+    /** A fingerprint unlock worked: the streak ends, the master clock is untouched. */
+    resetPrfFailures: guarded(() => stoRun(db, [STO_GUARD], 'readwrite', (tx) => {
+      const st = tx.objectStore(STO_GUARD);
+      stoGet(st, STO_PRF_KEY, (v) => {
+        const g = v && typeof v === 'object' ? v : {};
+        st.put({ failCount: 0, lastMasterAt: stoNonNegInt(g.lastMasterAt) }, STO_PRF_KEY);
+      });
+    })),
+
     resetGuard: guarded(() => stoRun(db, [STO_GUARD], 'readwrite', (tx) => {
       tx.objectStore(STO_GUARD).delete(STO_GUARD_KEY);
     })),
@@ -1085,7 +1342,7 @@ function stoMake(db) {
             abortWith('IO');
             return;
           }
-          if (head.salt.length !== expectedSalt.length || !head.salt.every((b, i) => b === expectedSalt[i])) { abortWith('MASTER_CHANGED'); return; }
+          if (head.masterId.length !== expectedSalt.length || !head.masterId.every((b, i) => b === expectedSalt[i])) { abortWith('MASTER_CHANGED'); return; }
           tx.objectStore(STO_DRAFT).put(buf, STO_VAULT_KEY);
         });
       });
@@ -1271,7 +1528,32 @@ const encryptContainer = async (key, f) => {
 };
 
 /**
- * Decrypts a parsed container. Any failure (wrong key, modified header or ciphertext) is the same
+ * Encrypts plaintext into a version 2 container with the data key (DEK). `slots` are already encoded key slots;
+ * the whole header including them is the AAD. A fresh random IV is generated on every call.
+ * @param {CryptoKey} dek
+ * @param {{type:number, vaultId:Uint8Array, keyEpoch:Uint8Array, rev:number, createdAt:number, slots:Uint8Array[], plaintext:Uint8Array}} f
+ * @returns {Promise<Uint8Array>}
+ */
+const encryptContainerV2 = async (dek, f) => {
+  const fields = f || {};
+  if (!(fields.plaintext instanceof Uint8Array)) throw new ContainerError('BAD_INPUT');
+  if (fields.plaintext.length + 16 > MAX_CT_BYTES) throw new ContainerError('TOO_LARGE');
+  const iv = randomBytes(CRY_IV_LEN);
+  const header = encodeHeaderV2({
+    type: fields.type, vaultId: fields.vaultId, keyEpoch: fields.keyEpoch, rev: fields.rev, createdAt: fields.createdAt,
+    slots: fields.slots, iv, ctLen: fields.plaintext.length + 16,
+  });
+  let ct;
+  try {
+    ct = new Uint8Array(await globalThis.crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: header, tagLength: CRY_TAG_BITS }, dek, fields.plaintext));
+  } catch {
+    throw new ContainerError('BAD_INPUT');
+  }
+  return concatBytes(header, ct);
+};
+
+/**
+ * Decrypts a parsed container (version 1 with the password key, version 2 with the DEK). Any failure (wrong key, modified header or ciphertext) is the same
  * ContainerError with code DECRYPT_FAILED.
  * @param {CryptoKey} key
  * @param {object} parsed result of parseContainer
@@ -1279,9 +1561,12 @@ const encryptContainer = async (key, f) => {
  */
 const decryptContainer = async (key, parsed) => {
   try {
-    if (!parsed || parsed.header.length !== HEADER_LEN) throw new Error('bad parsed');
+    const okLen = parsed && parsed.header && (parsed.version === 2 ? parsed.header.length <= MAX_HEADER_V2 : parsed.header.length === HEADER_LEN);
+    if (!okLen) throw new Error('bad parsed');
+    const iv = parsed.version === 2 ? parsed.iv : parsed.header.subarray(28, 28 + CRY_IV_LEN);
+    if (!(iv instanceof Uint8Array) || iv.length !== CRY_IV_LEN) throw new Error('bad parsed');
     const plain = await globalThis.crypto.subtle.decrypt(
-      { name: 'AES-GCM', iv: parsed.header.subarray(28, 28 + CRY_IV_LEN), additionalData: parsed.header, tagLength: CRY_TAG_BITS },
+      { name: 'AES-GCM', iv, additionalData: parsed.header, tagLength: CRY_TAG_BITS },
       key,
       parsed.ciphertext,
     );
@@ -1290,6 +1575,120 @@ const decryptContainer = async (key, parsed) => {
     throw new ContainerError('DECRYPT_FAILED');
   }
 };
+
+// ===== src/keyslots.js =====
+// Key slots of container version 2 (phase 2 design, P2): a random data key (DEK) encrypts the vault, and each slot holds
+// that DEK wrapped by one key-encryption key (KEK): the PASSWORD slot by the key derived from the master, a PRF slot by a
+// key derived from the passkey's PRF output. Everything here is WebCrypto only. The raw DEK exists only inside the
+// functions that create, enrol or rotate; callers wipe it. A session keeps a non-extractable copy.
+
+
+
+
+const DEK_LEN = 32;
+const KS_IV_LEN = 12;
+const KS_TAG_BITS = 128;
+const KS_PRF_LEN = 32;
+const KS_AAD_PREFIX = utf8Encode('VLT2-slot');
+const KS_PRF_INFO = utf8Encode('Vault V2 PRF KEK v1');
+
+const newDekBytes = () => randomBytes(DEK_LEN);
+
+/** A non-extractable AES-GCM-256 key for the body. The raw bytes are not wiped here: the caller owns them. */
+const importDek = async (raw) => {
+  if (!(raw instanceof Uint8Array) || raw.length !== DEK_LEN) throw new ContainerError('BAD_INPUT');
+  return globalThis.crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+};
+
+/** The slot fields that identify a slot (everything except wrapIv and the wrapped key), the part of the wrap AAD that binds a slot to itself. */
+function passwordDescriptor(iterations, salt) {
+  const params = new Uint8Array(12);
+  writeUint32BE(params, 0, iterations);
+  return concatBytes(Uint8Array.of(SLOT_TYPE.PASSWORD, 1), params, salt);
+}
+
+function prfDescriptor(credId, prfSalt) {
+  return concatBytes(Uint8Array.of(SLOT_TYPE.PRF, 1, credId.length), credId, prfSalt);
+}
+
+const ksAad = (vaultId, descriptor) => concatBytes(KS_AAD_PREFIX, vaultId, descriptor);
+
+async function ksWrap(kek, rawDek, vaultId, descriptor) {
+  if (!(rawDek instanceof Uint8Array) || rawDek.length !== DEK_LEN) throw new ContainerError('BAD_INPUT');
+  const wrapIv = randomBytes(KS_IV_LEN);
+  const wrapped = new Uint8Array(await globalThis.crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv: wrapIv, additionalData: ksAad(vaultId, descriptor), tagLength: KS_TAG_BITS },
+    kek,
+    rawDek,
+  ));
+  return { wrapIv, wrapped };
+}
+
+async function ksUnwrap(kek, slot, vaultId) {
+  try {
+    const raw = await globalThis.crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: slot.wrapIv, additionalData: ksAad(vaultId, slot.descriptor), tagLength: KS_TAG_BITS },
+      kek,
+      slot.wrapped,
+    );
+    return new Uint8Array(raw);
+  } catch {
+    throw new ContainerError('DECRYPT_FAILED');
+  }
+}
+
+/** Key derived from a PRF output (32 bytes): HKDF-SHA256, salt = vaultId, info "Vault V2 PRF KEK v1". The PRF bytes are not wiped here. */
+const prfKek = async (prf, vaultId) => {
+  if (!(prf instanceof Uint8Array) || prf.length !== KS_PRF_LEN || !(vaultId instanceof Uint8Array) || vaultId.length !== 16) throw new ContainerError('BAD_INPUT');
+  const subtle = globalThis.crypto.subtle;
+  const base = await subtle.importKey('raw', prf, 'HKDF', false, ['deriveKey']);
+  return subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: vaultId, info: KS_PRF_INFO }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+};
+
+/**
+ * Builds the encoded PASSWORD slot: the DEK wrapped by `kek`, which is the key PBKDF2(master, salt, iterations).
+ * (A version 1 vault key is exactly that key, so it can wrap a new DEK without the master being typed again.)
+ */
+const buildPasswordSlot = async ({ kek, salt, iterations, rawDek, vaultId }) => {
+  const { wrapIv, wrapped } = await ksWrap(kek, rawDek, vaultId, passwordDescriptor(iterations, salt));
+  return encodePasswordSlot({ iterations, salt, wrapIv, wrapped });
+};
+
+/** Builds the encoded PRF slot from the passkey's PRF output. */
+const buildPrfSlot = async ({ prf, credId, prfSalt, rawDek, vaultId }) => {
+  const kek = await prfKek(prf, vaultId);
+  const { wrapIv, wrapped } = await ksWrap(kek, rawDek, vaultId, prfDescriptor(credId, prfSalt));
+  return encodePrfSlot({ credId, prfSalt, wrapIv, wrapped });
+};
+
+/** Derives the KEK from the master and unwraps the DEK of the PASSWORD slot. secretBytes is wiped. Throws DECRYPT_FAILED on a wrong master. */
+const unwrapWithPassword = async (parsed, secretBytes) => {
+  const slot = parsed.slots[0];
+  const kek = await deriveVaultKey(secretBytes, slot.salt, slot.iterations);
+  return ksUnwrap(kek, slot, parsed.vaultId);
+};
+
+/** Unwraps the DEK of the PASSWORD slot with an already derived KEK (a version 1 key, or a freshly derived one). */
+const unwrapWithKek = (parsed, kek) => ksUnwrap(kek, parsed.slots[0], parsed.vaultId);
+
+/** The PRF slot for a credential id, or null. */
+function findPrfSlot(parsed, credId) {
+  if (!(credId instanceof Uint8Array)) return null;
+  for (const s of parsed.slots) if (s.slotType === SLOT_TYPE.PRF && equalBytes(s.credId, credId)) return s;
+  return null;
+}
+
+/** Unwraps the DEK of a PRF slot. The PRF bytes are NOT wiped here (the caller wipes them). Throws DECRYPT_FAILED. */
+const unwrapWithPrf = async (parsed, slot, prf) => {
+  const kek = await prfKek(prf, parsed.vaultId);
+  return ksUnwrap(kek, slot, parsed.vaultId);
+};
+
+/** Descriptions of the PRF slots of a parsed container for the lock screen: [{credId, prfSalt}]. */
+const prfCredentials = (parsed) => parsed.slots.filter((s) => s.slotType === SLOT_TYPE.PRF).map((s) => ({ credId: s.credId, prfSalt: s.prfSalt }));
+
+/** Encoded slots of a parsed container, PASSWORD first. */
+const slotBytes = (parsed) => parsed.slots.map((s) => s.raw);
 
 // ===== src/model.js =====
 // Vault data model (plan section 3). Pure functions only: no I/O, no clock, no randomness.
@@ -1838,11 +2237,15 @@ function mergeIntoModel(model, incoming, opts) {
 
 
 
+
 const SES_IDLE_MS = 5 * 60 * 1000;
 const SES_HOLD_MS = 5000; // how long a commit may keep the key after a lock
 const SES_MAX_WAIT_MS = 900 * 1000;
 const SES_MAX_RETRIES = 3;
 const SES_DRAFT_MAX_BYTES = 2 * 1024 * 1024;
+const PRF_MAX_FAILS = 3; // fingerprint failures in a row before the master is required
+const PRF_MASTER_MAX_AGE_MS = 30 * 24 * 3600 * 1000; // the master is required when the last entry is older than this
+const SES_CLOCK_SKEW_MS = 5 * 60 * 1000;
 
 const sesCode = (e, dflt) => (e instanceof StoreError || e instanceof ModelError || e instanceof ContainerError ? e.code : dflt);
 const sesNotOpen = () => ({ ok: false, code: 'NOT_OPEN' });
@@ -1866,6 +2269,54 @@ function sesChangedIds(a, b) {
 
 const sesItemIds = (set) => [...set].filter((id) => !id.startsWith('cat:'));
 
+/** The in-memory head for a parsed stored vault. Version 1: key = password key. Version 2: key = the data key (DEK). */
+function sesHead(parsed, key, model) {
+  return {
+    key, model, rev: parsed.rev, vaultId: parsed.vaultId, version: parsed.version, createdAt: parsed.createdAt, pending: 0, dead: false,
+    salt: parsed.salt, iterations: parsed.iterations,
+    masterId: parsed.masterId,
+    keyEpoch: parsed.version === 2 ? parsed.keyEpoch : null,
+    slots: parsed.version === 2 ? slotBytes(parsed) : null,
+  };
+}
+
+/** Does a stored file still carry the master identity this head was opened with? (Same vault, same salt / key epoch, same version.) */
+function sesSameMaster(h, parsed) {
+  if (!equalBytes(parsed.vaultId, h.vaultId) || parsed.version !== h.version) return false;
+  return h.version === 2 ? equalBytes(parsed.keyEpoch, h.keyEpoch) : (equalBytes(parsed.salt, h.salt) && parsed.iterations === h.iterations);
+}
+
+/** Writes a container of any type for a head (or a copy of one): version 1 as before, version 2 with the head's slots (non-local types carry the PASSWORD slot only). */
+function sesSeal(h, f) {
+  if (h.version === 2) {
+    return encryptContainerV2(h.key, {
+      type: f.type, vaultId: h.vaultId, keyEpoch: h.keyEpoch, rev: f.rev, createdAt: f.createdAt, slots: f.type === CONTAINER_TYPE.LOCAL ? h.slots : [h.slots[0]], plaintext: f.plaintext,
+    });
+  }
+  return encryptContainer(h.key, { type: f.type, iterations: h.iterations, salt: h.salt, vaultId: h.vaultId, rev: f.rev, createdAt: f.createdAt, plaintext: f.plaintext });
+}
+
+/**
+ * Opens a stored or backup container with the master. Version 1: the key is the password key. Version 2: the password key
+ * unwraps the DEK. rawDek is returned for the callers that must wrap it again (they wipe it); everyone else wipes it at once.
+ * secret is wiped. Throws ContainerError DECRYPT_FAILED for a wrong master or a damaged file.
+ */
+async function sesOpenMaster(parsed, secret) {
+  if (parsed.version !== 2) {
+    const key = await deriveVaultKey(secret, parsed.salt, parsed.iterations);
+    return { key, kek: key, plain: await decryptContainer(key, parsed), rawDek: null };
+  }
+  const kek = await deriveVaultKey(secret, parsed.slots[0].salt, parsed.slots[0].iterations);
+  const rawDek = await unwrapWithKek(parsed, kek);
+  try {
+    const key = await importDek(rawDek);
+    return { key, kek, plain: await decryptContainer(key, parsed), rawDek };
+  } catch (e) {
+    wipeBytes(rawDek);
+    throw e;
+  }
+}
+
 /**
  * @param {{store: object|(() => Promise<object>), now: () => number, randomId: () => string, broadcast?: (msg: object) => void}} deps
  */
@@ -1888,6 +2339,7 @@ function createSession(deps) {
   let lastActivity = 0;
   let idleTimer = null;
   let pendingFailure = null;
+  let masterChangeNote = null; // set by a master change, taken once by the screen that follows it
   const listeners = new Set();
 
   const emit = (e) => {
@@ -1910,6 +2362,13 @@ function createSession(deps) {
       if (cur && cur.vaultId === id && cur.rev >= rev) return;
       store.setHwm({ vaultId: id, rev });
     } catch { /* hwm is advisory */ }
+  }
+
+  /** The master was just accepted (or set): restarts the 30-day clock of fingerprint unlock. Advisory, never fails the caller. */
+  function markMaster() {
+    try {
+      Promise.resolve(store.markMasterEntry(now())).catch(() => {});
+    } catch { /* advisory */ }
   }
 
   const getUnlockWait = () => Math.min(SES_MAX_WAIT_MS, Math.max(0, guard.nextAllowedAt - now()));
@@ -1993,6 +2452,7 @@ function createSession(deps) {
     setState('DangTao');
     const myEpoch = epoch;
     let secret = null;
+    let rawDek = null;
     try {
       validateModel(initialModel);
       const plaintext = serializeModel(initialModel);
@@ -2004,15 +2464,20 @@ function createSession(deps) {
       }
       const salt = randomBytes(16);
       const vaultId = randomBytes(16);
-      const key = await deriveVaultKey(secret, salt, KDF_ITERATIONS);
+      const keyEpoch = randomBytes(16);
+      const kek = await deriveVaultKey(secret, salt, KDF_ITERATIONS);
+      rawDek = newDekBytes();
+      const pwSlot = await buildPasswordSlot({ kek, salt, iterations: KDF_ITERATIONS, rawDek, vaultId });
+      const key = await importDek(rawDek);
       const createdAt = now();
-      const bytes = await encryptContainer(key, { type: CONTAINER_TYPE.LOCAL, iterations: KDF_ITERATIONS, salt, vaultId, rev: 1, createdAt, plaintext });
+      const bytes = await encryptContainerV2(key, { type: CONTAINER_TYPE.LOCAL, vaultId, keyEpoch, rev: 1, createdAt, slots: [pwSlot], plaintext });
       wipeBytes(plaintext);
       await store.createVault(bytes);
       updateHwm(vaultId, 1);
       vaultLost = false;
+      markMaster();
       if (epoch !== myEpoch) return { ok: true, locked: true }; // locked meanwhile: vault exists, key is dropped
-      head = { key, model: initialModel, rev: 1, vaultId, salt, iterations: KDF_ITERATIONS, createdAt, pending: 0, dead: false };
+      head = sesHead(parseContainer(bytes, { allowedTypes: [CONTAINER_TYPE.LOCAL] }), key, initialModel);
       lockReason = null;
       lastActivity = now();
       armIdle();
@@ -2027,6 +2492,7 @@ function createSession(deps) {
       return { ok: false, code };
     } finally {
       if (secret) wipeBytes(secret);
+      if (rawDek) wipeBytes(rawDek);
     }
   }
 
@@ -2056,13 +2522,14 @@ function createSession(deps) {
       } catch {
         return back('WRONG_PASSWORD');
       }
-      const key = await deriveVaultKey(secret, parsed.salt, parsed.iterations);
-      let plain;
+      let opened;
       try {
-        plain = await decryptContainer(key, parsed);
+        opened = await sesOpenMaster(parsed, secret);
       } catch {
         return back('WRONG_PASSWORD');
       }
+      if (opened.rawDek) wipeBytes(opened.rawDek);
+      const { key, plain } = opened;
       let model;
       try {
         model = parseModel(plain);
@@ -2076,13 +2543,17 @@ function createSession(deps) {
       // The restored state is exactly the file, so the file counts as the latest backup.
       model = { ...model, backup: { lastAt: now(), lastRev: rev } };
       const plaintext = serializeModel(model);
-      const bytes = await encryptContainer(key, { type: CONTAINER_TYPE.LOCAL, iterations: parsed.iterations, salt: parsed.salt, vaultId: parsed.vaultId, rev, createdAt: parsed.createdAt, plaintext });
+      // A version 1 file stays version 1 (key and salt kept); a version 2 file keeps its DEK, key epoch and PASSWORD slot (never a PRF slot).
+      const bytes = parsed.version === 2
+        ? await encryptContainerV2(key, { type: CONTAINER_TYPE.LOCAL, vaultId: parsed.vaultId, keyEpoch: parsed.keyEpoch, rev, createdAt: parsed.createdAt, slots: [parsed.slots[0].raw], plaintext })
+        : await encryptContainer(key, { type: CONTAINER_TYPE.LOCAL, iterations: parsed.iterations, salt: parsed.salt, vaultId: parsed.vaultId, rev, createdAt: parsed.createdAt, plaintext });
       wipeBytes(plaintext);
       await store.createVault(bytes);
       updateHwm(parsed.vaultId, rev);
       vaultLost = false;
+      markMaster();
       if (epoch !== myEpoch) return { ok: true, locked: true };
-      head = { key, model, rev, vaultId: parsed.vaultId, salt: parsed.salt, iterations: parsed.iterations, createdAt: parsed.createdAt, pending: 0, dead: false };
+      head = sesHead(parseContainer(bytes, { allowedTypes: [CONTAINER_TYPE.LOCAL] }), key, model);
       lockReason = null;
       lastActivity = now();
       armIdle();
@@ -2140,14 +2611,15 @@ function createSession(deps) {
       } catch {
         return wrong();
       }
-      const key = await deriveVaultKey(secret, parsed.salt, parsed.iterations);
-      if (cancelled()) return CANCELLED;
-      let plain;
+      let opened;
       try {
-        plain = await decryptContainer(key, parsed);
+        opened = await sesOpenMaster(parsed, secret);
       } catch {
         return cancelled() ? CANCELLED : wrong();
       }
+      if (opened.rawDek) wipeBytes(opened.rawDek);
+      if (cancelled()) return CANCELLED;
+      const { key, plain } = opened;
       let model;
       try {
         model = parseModel(plain);
@@ -2163,11 +2635,12 @@ function createSession(deps) {
       const mark = store.getHwm();
       rollback = Boolean(mark && mark.vaultId === toBase64(parsed.vaultId) && parsed.rev < mark.rev); // judged on the real stored rev
       guard = { failCount: 0, nextAllowedAt: 0, lastFailAt: 0 };
-      head = { key, model, rev: parsed.rev, vaultId: parsed.vaultId, salt: parsed.salt, iterations: parsed.iterations, createdAt: parsed.createdAt, pending: 0, dead: false };
+      head = sesHead(parsed, key, model);
       lockReason = null;
       lastActivity = now();
       armIdle();
       updateHwm(parsed.vaultId, parsed.rev);
+      markMaster();
       setState('DaMo');
       if (store.requestPersist) store.requestPersist();
       return { ok: true };
@@ -2193,7 +2666,7 @@ function createSession(deps) {
     } catch {
       throw fail('CORRUPT');
     }
-    if (!equalBytes(parsed.vaultId, h.vaultId) || !equalBytes(parsed.salt, h.salt) || parsed.iterations !== h.iterations) throw fail('MASTER_CHANGED');
+    if (!sesSameMaster(h, parsed)) throw fail('MASTER_CHANGED');
     const key = h.key;
     if (h.dead || !key) throw fail('LOCK_TIMEOUT');
     let plain;
@@ -2202,6 +2675,7 @@ function createSession(deps) {
     } catch {
       throw fail('MASTER_CHANGED');
     }
+    if (h.version === 2) h.slots = slotBytes(parsed); // another tab may have turned fingerprint unlock on or off
     try {
       return { model: parseModel(plain), rev: parsed.rev };
     } catch {
@@ -2252,12 +2726,11 @@ function createSession(deps) {
     touched = sesChangedIds(base, mine);
     for (let attempt = 0; ; attempt += 1) {
       if (h.dead) return failWith('LOCK_TIMEOUT');
-      const key = h.key;
       const rev = h.rev + 1;
       let bytes;
       try {
         const plaintext = serializeModel(mine);
-        bytes = await encryptContainer(key, { type: CONTAINER_TYPE.LOCAL, iterations: h.iterations, salt: h.salt, vaultId: h.vaultId, rev, createdAt: h.createdAt, plaintext });
+        bytes = await sesSeal(h, { type: CONTAINER_TYPE.LOCAL, rev, createdAt: h.createdAt, plaintext });
         wipeBytes(plaintext);
       } catch (e) {
         return failWith(sesCode(e, 'FAILED'));
@@ -2310,6 +2783,8 @@ function createSession(deps) {
     if (head !== h || h.dead) return sesNotOpen();
     let oldSecret = null;
     let newSecret = null;
+    let opened = null;
+    let newRaw = null;
     try {
       const att = await store.beginAttempt(now());
       guard = att.guard;
@@ -2328,15 +2803,15 @@ function createSession(deps) {
       } catch {
         return wrong();
       }
-      const oldKey = await deriveVaultKey(oldSecret, parsed.salt, parsed.iterations);
-      let plain;
       try {
-        plain = await decryptContainer(oldKey, parsed);
+        opened = await sesOpenMaster(parsed, oldSecret);
       } catch {
         return wrong();
       }
+      if (opened.rawDek) wipeBytes(opened.rawDek);
       await store.resetGuard();
       guard = { failCount: 0, nextAllowedAt: 0, lastFailAt: 0 };
+      const { key: oldKey, plain } = opened;
       let latest;
       try {
         latest = parseModel(plain);
@@ -2349,14 +2824,44 @@ function createSession(deps) {
         return { ok: false, code: 'BAD_SECRET' };
       }
       const newSalt = randomBytes(16);
-      const newKey = await deriveVaultKey(newSecret, newSalt, KDF_ITERATIONS);
+      const newKek = await deriveVaultKey(newSecret, newSalt, KDF_ITERATIONS);
       const newRev = parsed.rev + 1;
       const plaintext = serializeModel(latest);
-      const newBytes = await encryptContainer(newKey, { type: CONTAINER_TYPE.LOCAL, iterations: KDF_ITERATIONS, salt: newSalt, vaultId: parsed.vaultId, rev: newRev, createdAt: parsed.createdAt, plaintext });
-      // Trial decryption with the new key before anything is written.
-      const trial = await decryptContainer(newKey, parseContainer(newBytes, { allowedTypes: [CONTAINER_TYPE.LOCAL] }));
-      const trialOk = equalBytes(trial, plaintext);
-      wipeBytes(trial);
+      // Version 1 vaults stay version 1 (the key is the master key). Version 2 vaults get a NEW data key and key epoch and lose their
+      // PRF slots (a wrapped copy of the old data key must not outlive the master it protected); the person is asked to turn fingerprint unlock on again.
+      let newBytes;
+      let seal;
+      let nextKey = newKek;
+      let nextSlots = null;
+      let nextEpoch = null;
+      let droppedPrf = false;
+      if (parsed.version === 2) {
+        newRaw = newDekBytes();
+        const pwSlot = await buildPasswordSlot({ kek: newKek, salt: newSalt, iterations: KDF_ITERATIONS, rawDek: newRaw, vaultId: parsed.vaultId });
+        nextKey = await importDek(newRaw);
+        nextSlots = [pwSlot];
+        nextEpoch = randomBytes(16);
+        droppedPrf = parsed.slots.length > 1;
+        seal = (type, pt, createdAt) => encryptContainerV2(nextKey, { type, vaultId: parsed.vaultId, keyEpoch: nextEpoch, rev: newRev, createdAt, slots: nextSlots, plaintext: pt });
+      } else {
+        seal = (type, pt, createdAt) => encryptContainer(newKek, { type, iterations: KDF_ITERATIONS, salt: newSalt, vaultId: parsed.vaultId, rev: newRev, createdAt, plaintext: pt });
+      }
+      newBytes = await seal(CONTAINER_TYPE.LOCAL, plaintext, parsed.createdAt);
+      // Trial decryption with the new secret before anything is written: for version 2 the PASSWORD slot must give the DEK and the DEK the body.
+      const check = parseContainer(newBytes, { allowedTypes: [CONTAINER_TYPE.LOCAL] });
+      let trialOk = false;
+      if (parsed.version === 2) {
+        const got = await unwrapWithKek(check, newKek);
+        trialOk = equalBytes(got, newRaw);
+        wipeBytes(got);
+      } else {
+        trialOk = true;
+      }
+      if (trialOk) {
+        const trial = await decryptContainer(nextKey, check);
+        trialOk = equalBytes(trial, plaintext);
+        wipeBytes(trial);
+      }
       wipeBytes(plaintext);
       if (!trialOk) return { ok: false, code: 'VERIFY_FAILED' };
       // The draft is re-encrypted in the same transaction as the vault; one that cannot be read is dropped.
@@ -2365,7 +2870,7 @@ function createSession(deps) {
       if (draftBytes !== null) {
         try {
           const dplain = await decryptContainer(oldKey, parseContainer(draftBytes, { allowedTypes: [CONTAINER_TYPE.DRAFT] }));
-          draftOpt = await encryptContainer(newKey, { type: CONTAINER_TYPE.DRAFT, iterations: KDF_ITERATIONS, salt: newSalt, vaultId: parsed.vaultId, rev: newRev, createdAt: now(), plaintext: dplain });
+          draftOpt = await seal(CONTAINER_TYPE.DRAFT, dplain, now());
           wipeBytes(dplain);
         } catch {
           draftOpt = null;
@@ -2374,19 +2879,29 @@ function createSession(deps) {
       await store.casPut(parsed.rev, newBytes, draftOpt === undefined ? undefined : { draft: draftOpt });
       // Only after oncomplete does the in-memory key change.
       if (!h.dead) {
-        h.key = newKey;
-        h.salt = newSalt;
-        h.iterations = KDF_ITERATIONS;
+        h.key = nextKey;
         h.rev = newRev;
         h.model = latest;
+        h.salt = newSalt;
+        h.iterations = KDF_ITERATIONS;
+        if (parsed.version === 2) {
+          h.keyEpoch = nextEpoch;
+          h.slots = nextSlots;
+          h.masterId = nextEpoch;
+        } else {
+          h.masterId = newSalt;
+        }
       }
       updateHwm(parsed.vaultId, newRev);
+      markMaster();
+      masterChangeNote = { droppedPrf };
       send({ type: 'master-changed', rev: newRev, tab: tabId });
       if (head === h) emit({ type: 'model', state });
-      return { ok: true, rev: newRev };
+      return { ok: true, rev: newRev, droppedPrf };
     } finally {
       if (oldSecret) wipeBytes(oldSecret);
       if (newSecret) wipeBytes(newSecret);
+      if (newRaw) wipeBytes(newRaw);
     }
   }
 
@@ -2413,18 +2928,31 @@ function createSession(deps) {
       } catch (e) {
         return { ok: false, code: sesCode(e, 'CORRUPT') };
       }
-      if (!equalBytes(cur.vaultId, h.vaultId) || !equalBytes(cur.salt, h.salt) || cur.iterations !== h.iterations) {
+      if (!sesSameMaster(h, cur)) {
         if (head === h && !h.dead) lock('master-changed');
         return { ok: false, code: 'MASTER_CHANGED' };
       }
       if (cur.rev !== h.rev) return { ok: false, code: 'CONFLICT' };
       if (h.dead || !h.key) return sesNotOpen();
       const plaintext = serializeModel(h.model);
+      let raw = null;
       try {
-        const bytes = await encryptContainer(key, { type: CONTAINER_TYPE.BACKUP, iterations: h.iterations, salt: h.salt, vaultId: h.vaultId, rev: h.rev, createdAt: h.createdAt, plaintext });
+        let bytes;
+        if (h.version === 2) {
+          // Same DEK and key epoch, the PASSWORD slot only: a backup never carries a PRF slot.
+          bytes = await sesSeal(h, { type: CONTAINER_TYPE.BACKUP, rev: h.rev, createdAt: h.createdAt, plaintext });
+        } else {
+          // A version 1 vault still writes a version 2 backup: its own new DEK, wrapped by the vault's password key
+          // (the key PBKDF2(master, salt, iterations) that the vault already holds), so the master is not needed again.
+          raw = newDekBytes();
+          const pwSlot = await buildPasswordSlot({ kek: key, salt: h.salt, iterations: h.iterations, rawDek: raw, vaultId: h.vaultId });
+          const dek = await importDek(raw);
+          bytes = await encryptContainerV2(dek, { type: CONTAINER_TYPE.BACKUP, vaultId: h.vaultId, keyEpoch: randomBytes(16), rev: h.rev, createdAt: h.createdAt, slots: [pwSlot], plaintext });
+        }
         return { ok: true, bytes, rev: h.rev };
       } finally {
         wipeBytes(plaintext);
+        if (raw) wipeBytes(raw);
       }
     });
   }
@@ -2446,7 +2974,8 @@ function createSession(deps) {
     if (typeof obj !== 'object' || obj === null) return Promise.resolve({ ok: false, code: 'BAD_INPUT' });
     const h = head;
     // Everything the write needs is captured now: a lock afterwards does not cancel it.
-    const { key, iterations, salt, vaultId, rev } = h;
+    const snap = { ...h };
+    const { masterId, rev } = h;
     let plaintext;
     try {
       plaintext = utf8Encode(JSON.stringify(obj));
@@ -2457,8 +2986,8 @@ function createSession(deps) {
     touch();
     const run = draftChain.then(async () => {
       try {
-        const bytes = await encryptContainer(key, { type: CONTAINER_TYPE.DRAFT, iterations, salt, vaultId, rev, createdAt: now(), plaintext });
-        await store.putDraft(bytes, salt);
+        const bytes = await sesSeal(snap, { type: CONTAINER_TYPE.DRAFT, rev, createdAt: now(), plaintext });
+        await store.putDraft(bytes, masterId);
         return { ok: true };
       } catch (e) {
         return { ok: false, code: sesCode(e, 'FAILED') };
@@ -2477,7 +3006,7 @@ function createSession(deps) {
       const bytes = await store.getDraft();
       if (bytes === null || head !== h || !h.key) return null;
       const parsed = parseContainer(bytes, { allowedTypes: [CONTAINER_TYPE.DRAFT] });
-      if (!equalBytes(parsed.vaultId, h.vaultId)) return null;
+      if (!equalBytes(parsed.vaultId, h.vaultId) || parsed.version !== h.version || !equalBytes(parsed.masterId, h.masterId)) return null;
       const plain = await decryptContainer(h.key, parsed);
       let obj;
       try {
@@ -2498,6 +3027,409 @@ function createSession(deps) {
     } catch (e) {
       return { ok: false, code: sesCode(e, 'FAILED') };
     }
+  }
+
+  /* ------------------------------------------------------------ fingerprint unlock (PRF slots) */
+
+  /**
+   * May the fingerprint be offered right now? No during a master backoff, after PRF_MAX_FAILS failures in a row, and when the
+   * last accepted master entry is older than PRF_MASTER_MAX_AGE_MS (or unknown, or in the future beyond a small clock skew).
+   * @returns {Promise<{allowed: boolean, reason?: 'WAIT'|'FAILS'|'STALE', waitMs?: number}>}
+   */
+  async function prfPolicy() {
+    if (!store) return { allowed: false, reason: 'STALE' };
+    const g = await store.getGuard();
+    const wait = Math.min(SES_MAX_WAIT_MS, Math.max(0, g.nextAllowedAt - now()));
+    if (wait > 0) return { allowed: false, reason: 'WAIT', waitMs: wait };
+    const st = await store.getPrfState();
+    if (st.failCount >= PRF_MAX_FAILS) return { allowed: false, reason: 'FAILS' };
+    const age = now() - st.lastMasterAt;
+    if (st.lastMasterAt === 0 || age > PRF_MASTER_MAX_AGE_MS || age < -SES_CLOCK_SKEW_MS) return { allowed: false, reason: 'STALE' };
+    return { allowed: true };
+  }
+
+  /** What the lock screen needs to offer the fingerprint: the passkeys of the stored vault and whether the rules allow it now. No key work. */
+  async function getLockInfo() {
+    const none = { prf: [], policy: { allowed: false, reason: 'NONE' } };
+    if (state !== 'DaKhoa' || !store) return none;
+    try {
+      const bytes = await store.readVault();
+      if (bytes === null) return none;
+      const parsed = parseContainer(bytes, { allowedTypes: [CONTAINER_TYPE.LOCAL] });
+      const creds = parsed.version === 2 ? prfCredentials(parsed) : [];
+      if (creds.length === 0) return none;
+      return { prf: creds, policy: await prfPolicy() };
+    } catch {
+      return none;
+    }
+  }
+
+  /** A fingerprint ceremony failed or was refused before it reached us: one more failure in a row. Returns the policy after it. */
+  async function notePrfFailure() {
+    try {
+      await store.notePrfFailure();
+      return await prfPolicy();
+    } catch {
+      return { allowed: false, reason: 'FAILS' };
+    }
+  }
+
+  /**
+   * Unlock with the PRF output of a passkey, obtained while locked. prf is wiped before this returns. The master is always the fallback:
+   * every refusal here leaves the lock screen as it was.
+   * @param {Uint8Array} credId credential id the authenticator answered with
+   * @param {Uint8Array} prf 32 bytes
+   */
+  async function unlockWithPrf(credId, prf) {
+    const done = (r) => {
+      if (prf instanceof Uint8Array) wipeBytes(prf);
+      return r;
+    };
+    if (state !== 'DaKhoa') return done({ ok: false, code: 'BAD_STATE' });
+    setState('DangMo');
+    const myEpoch = epoch;
+    const cancelled = () => epoch !== myEpoch;
+    const CANCELLED = { ok: false, code: 'CANCELLED' };
+    let rawDek = null;
+    const back = (r) => {
+      setState('DaKhoa');
+      return done(r);
+    };
+    try {
+      const pol = await prfPolicy();
+      if (cancelled()) return done(CANCELLED);
+      if (!pol.allowed) return back({ ok: false, code: 'MASTER_REQUIRED', reason: pol.reason, waitMs: pol.waitMs || 0 });
+      const bytes = await store.readVault();
+      if (cancelled()) return done(CANCELLED);
+      if (bytes === null) {
+        vaultLost = store.getHwm() !== null;
+        setState('KhongCoKho');
+        return done({ ok: false, code: 'NO_VAULT' });
+      }
+      let parsed;
+      try {
+        parsed = parseContainer(bytes, { allowedTypes: [CONTAINER_TYPE.LOCAL] });
+      } catch {
+        errorCode = 'CORRUPT';
+        setState('LoiLuuTru');
+        return done({ ok: false, code: 'CORRUPT' });
+      }
+      const fail = async (code) => {
+        const after = await notePrfFailure();
+        return back({ ok: false, code, reason: after.allowed ? undefined : after.reason });
+      };
+      const slot = parsed.version === 2 ? findPrfSlot(parsed, credId) : null;
+      if (!slot) return await fail('NO_SLOT');
+      let key;
+      let plain;
+      try {
+        rawDek = await unwrapWithPrf(parsed, slot, prf);
+        key = await importDek(rawDek);
+        plain = await decryptContainer(key, parsed);
+      } catch {
+        return cancelled() ? done(CANCELLED) : await fail('PRF_FAILED');
+      }
+      if (cancelled()) {
+        wipeBytes(plain);
+        return done(CANCELLED);
+      }
+      let model;
+      try {
+        model = parseModel(plain);
+      } catch {
+        errorCode = 'BAD_DATA';
+        setState('LoiLuuTru');
+        return done({ ok: false, code: 'BAD_DATA' });
+      } finally {
+        wipeBytes(plain);
+      }
+      await store.resetGuard(); // PRF success resets the master guard
+      await store.resetPrfFailures();
+      if (cancelled()) return done(CANCELLED);
+      const mark = store.getHwm();
+      rollback = Boolean(mark && mark.vaultId === toBase64(parsed.vaultId) && parsed.rev < mark.rev);
+      guard = { failCount: 0, nextAllowedAt: 0, lastFailAt: 0 };
+      head = sesHead(parsed, key, model);
+      lockReason = null;
+      lastActivity = now();
+      armIdle();
+      updateHwm(parsed.vaultId, parsed.rev);
+      setState('DaMo');
+      if (store.requestPersist) store.requestPersist();
+      return done({ ok: true });
+    } catch (e) {
+      if (cancelled()) return done(CANCELLED);
+      errorCode = sesCode(e, 'IO');
+      setState('LoiLuuTru');
+      return done({ ok: false, code: errorCode });
+    } finally {
+      if (rawDek) wipeBytes(rawDek);
+    }
+  }
+
+  /** What Settings needs: the container version of the open vault and how many passkeys are enrolled. */
+  function getSecurity() {
+    if (state !== 'DaMo' || !head) return null;
+    return { version: head.version, prfCount: head.version === 2 ? head.slots.length - 1 : 0 };
+  }
+
+  /**
+   * Turns fingerprint unlock on. The master is typed again (and counted by the guard). A version 1 vault is converted to
+   * version 2 in the same single commit that adds the PRF slot: new DEK wrapped by the PASSWORD slot (same salt and iterations)
+   * and by the PRF slot, body re-encrypted, trial unwrap of both slots before the write. `ceremony` runs the passkey creation
+   * and returns {credId, prfSalt, prf}; if the vault is locked while it runs (the page was hidden), nothing is written.
+   */
+  async function enablePrf(masterString, ceremony) {
+    if (state !== 'DaMo' || !head) return sesNotOpen();
+    if (typeof ceremony !== 'function') return { ok: false, code: 'BAD_INPUT' };
+    const h = head;
+    touch();
+    let secret = null;
+    let opened = null;
+    let prf = null;
+    let newRaw = null;
+    try {
+      const att = await store.beginAttempt(now());
+      guard = att.guard;
+      if (!att.counted) return { ok: false, code: 'WAIT', waitMs: getUnlockWait() };
+      const bytes = await store.readVault();
+      if (bytes === null) return { ok: false, code: 'MISSING' };
+      let parsed;
+      try {
+        parsed = parseContainer(bytes, { allowedTypes: [CONTAINER_TYPE.LOCAL] });
+      } catch {
+        return { ok: false, code: 'CORRUPT' };
+      }
+      if (!sesSameMaster(h, parsed)) {
+        if (head === h) lock('master-changed');
+        return { ok: false, code: 'MASTER_CHANGED' };
+      }
+      if (parsed.version === 2 && parsed.slots.length > 1) return { ok: false, code: 'ALREADY' };
+      const wrong = () => ({ ok: false, code: 'WRONG_PASSWORD', failCount: guard.failCount, waitMs: getUnlockWait() });
+      try {
+        secret = normalizeSecret(masterString);
+      } catch {
+        return wrong();
+      }
+      try {
+        opened = await sesOpenMaster(parsed, secret);
+      } catch {
+        return wrong();
+      }
+      await store.resetGuard();
+      guard = { failCount: 0, nextAllowedAt: 0, lastFailAt: 0 };
+      markMaster();
+      if (head !== h || h.dead) return { ok: false, code: 'LOCKED' };
+      let cer;
+      try {
+        cer = await ceremony();
+      } catch (e) {
+        return { ok: false, code: e && typeof e.code === 'string' ? e.code : 'CEREMONY_FAILED' };
+      }
+      prf = cer && cer.prf;
+      if (!cer || !(cer.credId instanceof Uint8Array) || cer.credId.length < 1 || cer.credId.length > 255
+        || !(cer.prfSalt instanceof Uint8Array) || cer.prfSalt.length !== 32 || !(prf instanceof Uint8Array) || prf.length !== 32) return { ok: false, code: 'CEREMONY_FAILED' };
+      if (head !== h || h.dead) return { ok: false, code: 'LOCKED' }; // locked during the ceremony (page hidden): nothing is written
+      const { credId, prfSalt } = cer;
+      const master = opened;
+      return await enqueue(h, async () => {
+        if (head !== h || h.dead) return { ok: false, code: 'LOCKED' };
+        const now2 = await store.readVault();
+        if (now2 === null) return { ok: false, code: 'MISSING' };
+        let cur;
+        try {
+          cur = parseContainer(now2, { allowedTypes: [CONTAINER_TYPE.LOCAL] });
+        } catch {
+          return { ok: false, code: 'CORRUPT' };
+        }
+        if (!sesSameMaster(h, cur)) {
+          if (head === h) lock('master-changed');
+          return { ok: false, code: 'MASTER_CHANGED' };
+        }
+        if (cur.version === 2 && cur.slots.length > 1) return { ok: false, code: 'ALREADY' };
+        let plain;
+        try {
+          plain = await decryptContainer(master.key, cur);
+        } catch {
+          return { ok: false, code: 'MASTER_CHANGED' };
+        }
+        let latest = null;
+        try {
+          const convert = cur.version !== 2;
+          let dekKey = master.key;
+          let rawDek = master.rawDek;
+          let slots;
+          let epochBytes;
+          if (convert) {
+            newRaw = newDekBytes();
+            rawDek = newRaw;
+            const pwSlot = await buildPasswordSlot({ kek: master.kek, salt: cur.salt, iterations: cur.iterations, rawDek, vaultId: cur.vaultId });
+            dekKey = await importDek(rawDek);
+            epochBytes = randomBytes(16);
+            slots = [pwSlot];
+            latest = parseModel(plain);
+          } else {
+            epochBytes = cur.keyEpoch;
+            slots = slotBytes(cur);
+          }
+          const prfSlot = await buildPrfSlot({ prf, credId, prfSalt, rawDek, vaultId: cur.vaultId });
+          slots = [...slots, prfSlot];
+          const newRev = cur.rev + 1;
+          const newBytes = await encryptContainerV2(dekKey, { type: CONTAINER_TYPE.LOCAL, vaultId: cur.vaultId, keyEpoch: epochBytes, rev: newRev, createdAt: cur.createdAt, slots, plaintext: plain });
+          // Trial unwrap of every slot and of the body before anything is written.
+          const check = parseContainer(newBytes, { allowedTypes: [CONTAINER_TYPE.LOCAL] });
+          const viaPw = await unwrapWithKek(check, master.kek);
+          const viaPrf = await unwrapWithPrf(check, findPrfSlot(check, credId), prf);
+          const body = await decryptContainer(dekKey, check);
+          const good = equalBytes(viaPw, rawDek) && equalBytes(viaPrf, rawDek) && equalBytes(body, plain);
+          wipeBytes(viaPw);
+          wipeBytes(viaPrf);
+          wipeBytes(body);
+          if (!good) return { ok: false, code: 'VERIFY_FAILED' };
+          let draftOpt;
+          if (convert) {
+            const draftBytes = await store.getDraft();
+            if (draftBytes !== null) {
+              try {
+                const dplain = await decryptContainer(master.key, parseContainer(draftBytes, { allowedTypes: [CONTAINER_TYPE.DRAFT] }));
+                draftOpt = await encryptContainerV2(dekKey, { type: CONTAINER_TYPE.DRAFT, vaultId: cur.vaultId, keyEpoch: epochBytes, rev: newRev, createdAt: now(), slots: [slots[0]], plaintext: dplain });
+                wipeBytes(dplain);
+              } catch {
+                draftOpt = null;
+              }
+            }
+          }
+          await store.casPut(cur.rev, newBytes, draftOpt === undefined ? undefined : { draft: draftOpt });
+          h.rev = newRev;
+          if (!h.dead) {
+            h.slots = slots;
+            if (convert) {
+              h.version = 2;
+              h.key = dekKey;
+              h.keyEpoch = epochBytes;
+              h.masterId = epochBytes;
+              h.model = latest;
+            }
+          }
+          updateHwm(cur.vaultId, newRev);
+          send({ type: convert ? 'master-changed' : 'commit', rev: newRev, tab: tabId });
+          if (head === h) emit({ type: 'model', state });
+          return { ok: true, rev: newRev, converted: convert };
+        } catch (e) {
+          return { ok: false, code: sesCode(e, 'FAILED') };
+        } finally {
+          wipeBytes(plain);
+        }
+      });
+    } finally {
+      if (secret) wipeBytes(secret);
+      if (prf instanceof Uint8Array) wipeBytes(prf);
+      if (opened && opened.rawDek) wipeBytes(opened.rawDek);
+      if (newRaw) wipeBytes(newRaw);
+    }
+  }
+
+  /**
+   * Turns fingerprint unlock off. The master is typed again (counted by the guard) and the keys are ROTATED, not just the slot dropped:
+   * a passkey that may have been compromised could have let someone copy the old container and its data key. New DEK, new key epoch,
+   * new PASSWORD slot (new salt, same iteration count), body and draft re-encrypted, trial unwrap, one commit. Old backups keep working
+   * with the master. Returns the credential ids that were removed (for signalUnknownCredential).
+   */
+  function disablePrf(masterString) {
+    if (state !== 'DaMo' || !head) return Promise.resolve(sesNotOpen());
+    const h = head;
+    touch();
+    return enqueue(h, async () => {
+      if (h.dead || !h.key) return sesNotOpen();
+      let secret = null;
+      let secret2 = null;
+      let opened = null;
+      let newRaw = null;
+      try {
+        const att = await store.beginAttempt(now());
+        guard = att.guard;
+        if (!att.counted) return { ok: false, code: 'WAIT', waitMs: getUnlockWait() };
+        let cur;
+        try {
+          const raw = await store.readVault();
+          if (raw === null) return { ok: false, code: 'MISSING' };
+          cur = parseContainer(raw, { allowedTypes: [CONTAINER_TYPE.LOCAL] });
+        } catch (e) {
+          return { ok: false, code: sesCode(e, 'CORRUPT') };
+        }
+        if (!sesSameMaster(h, cur)) {
+          if (head === h && !h.dead) lock('master-changed');
+          return { ok: false, code: 'MASTER_CHANGED' };
+        }
+        if (cur.version !== 2 || cur.slots.length < 2) return { ok: true, unchanged: true, removed: [] };
+        const wrong = () => ({ ok: false, code: 'WRONG_PASSWORD', failCount: guard.failCount, waitMs: getUnlockWait() });
+        try {
+          secret = normalizeSecret(masterString);
+          secret2 = normalizeSecret(masterString);
+        } catch {
+          return wrong();
+        }
+        try {
+          opened = await sesOpenMaster(cur, secret);
+        } catch {
+          return wrong();
+        }
+        wipeBytes(opened.rawDek);
+        await store.resetGuard();
+        guard = { failCount: 0, nextAllowedAt: 0, lastFailAt: 0 };
+        markMaster();
+        const iterations = cur.slots[0].iterations;
+        const newSalt = randomBytes(16);
+        const newKek = await deriveVaultKey(secret2, newSalt, iterations);
+        newRaw = newDekBytes();
+        const pwSlot = await buildPasswordSlot({ kek: newKek, salt: newSalt, iterations, rawDek: newRaw, vaultId: cur.vaultId });
+        const nextKey = await importDek(newRaw);
+        const nextEpoch = randomBytes(16);
+        const newRev = cur.rev + 1;
+        const seal = (type, pt, createdAt) => encryptContainerV2(nextKey, { type, vaultId: cur.vaultId, keyEpoch: nextEpoch, rev: newRev, createdAt, slots: [pwSlot], plaintext: pt });
+        const newBytes = await seal(CONTAINER_TYPE.LOCAL, opened.plain, cur.createdAt);
+        const check = parseContainer(newBytes, { allowedTypes: [CONTAINER_TYPE.LOCAL] });
+        const got = await unwrapWithKek(check, newKek);
+        const body = await decryptContainer(nextKey, check);
+        const good = equalBytes(got, newRaw) && equalBytes(body, opened.plain);
+        wipeBytes(got);
+        wipeBytes(body);
+        if (!good) return { ok: false, code: 'VERIFY_FAILED' };
+        let draftOpt;
+        const draftBytes = await store.getDraft();
+        if (draftBytes !== null) {
+          try {
+            const dplain = await decryptContainer(opened.key, parseContainer(draftBytes, { allowedTypes: [CONTAINER_TYPE.DRAFT] }));
+            draftOpt = await seal(CONTAINER_TYPE.DRAFT, dplain, now());
+            wipeBytes(dplain);
+          } catch {
+            draftOpt = null;
+          }
+        }
+        const latest = parseModel(opened.plain);
+        await store.casPut(cur.rev, newBytes, draftOpt === undefined ? undefined : { draft: draftOpt });
+        if (!h.dead) {
+          h.key = nextKey;
+          h.rev = newRev;
+          h.model = latest;
+          h.salt = newSalt;
+          h.keyEpoch = nextEpoch;
+          h.slots = [pwSlot];
+          h.masterId = nextEpoch;
+        }
+        updateHwm(cur.vaultId, newRev);
+        send({ type: 'master-changed', rev: newRev, tab: tabId });
+        if (head === h) emit({ type: 'model', state });
+        return { ok: true, rev: newRev, removed: prfCredentials(cur).map((c) => c.credId) };
+      } catch (e) {
+        return { ok: false, code: sesCode(e, 'FAILED') };
+      } finally {
+        if (secret) wipeBytes(secret);
+        if (secret2) wipeBytes(secret2);
+        if (opened && opened.plain) wipeBytes(opened.plain);
+        if (newRaw) wipeBytes(newRaw);
+      }
+    });
   }
 
   /** Another tab announced a change (BroadcastChannel). Own messages are ignored. */
@@ -2541,6 +3473,19 @@ function createSession(deps) {
     commit,
     getModel: () => (state === 'DaMo' && head ? head.model : null),
     changeMaster,
+    getLockInfo,
+    getPrfPolicy: prfPolicy,
+    notePrfFailure,
+    unlockWithPrf,
+    getSecurity,
+    enablePrf,
+    disablePrf,
+    /** What the last master change did that the next screen should tell: {droppedPrf}. Taken once. */
+    takeMasterChangeNote() {
+      const n = masterChangeNote;
+      masterChangeNote = null;
+      return n;
+    },
     exportBackup,
     restoreVault,
     applyImport,
@@ -3092,6 +4037,53 @@ const vi = {
   'group.none': 'Không có danh mục ({count})',
   'group.trash': 'Thùng rác ({count})',
   'group.back': 'Quay lại kho',
+
+  'bio.rowTitle': 'Mở khóa bằng vân tay',
+  'bio.rowOff': 'Đang tắt',
+  'bio.rowOn': 'Đang bật trên thiết bị này',
+  'bio.rowChecking': 'Đang kiểm tra thiết bị…',
+  'bio.unsupported.INSECURE': 'Không dùng được: trang này không phải kết nối an toàn.',
+  'bio.unsupported.NO_API': 'Không dùng được: trình duyệt này không hỗ trợ passkey.',
+  'bio.unsupported.NO_PRF': 'Không dùng được: trình duyệt hoặc nơi lưu passkey không hỗ trợ tính năng mà mở khóa bằng vân tay cần (WebAuthn PRF). Hãy dùng Chrome trên Android với Google Password Manager.',
+  'bio.unsupported.NO_PLATFORM': 'Không dùng được: thiết bị chưa cài vân tay hoặc khóa màn hình cho passkey.',
+  'bio.title': 'Mở khóa bằng vân tay',
+  'bio.lead': 'Mở kho bằng vân tay hoặc khóa màn hình thay cho việc gõ master. Master vẫn luôn dùng được.',
+  'bio.rules': 'Master sẽ được hỏi lại sau 3 lần vân tay sai liên tiếp, khi đang phải chờ vì gõ sai master, và ít nhất mỗi 30 ngày.',
+  'bio.convertTitle': 'Trước tiên, hãy sao lưu mới',
+  'bio.convertText': 'Bật tính năng này sẽ chuyển kho của bạn sang định dạng file mới trong một bước, và không chuyển ngược lại được. Từ giờ các bản sao lưu cũng dùng định dạng mới; file sao lưu cũ vẫn khôi phục được. Hãy sao lưu mới ngay bây giờ để luôn khôi phục được.',
+  'bio.backupNow': 'Sao lưu ngay',
+  'bio.backupAck': 'Tôi đã sao lưu mới',
+  'bio.masterLabel': 'Master',
+  'bio.masterHint': 'Gõ lại master để xác nhận là bạn.',
+  'bio.enable': 'Bật mở khóa bằng vân tay',
+  'bio.busy': 'Đang chờ vân tay của bạn…',
+  'bio.stepsHint': 'Thiết bị sẽ hỏi hai lần: một lần để tạo passkey và một lần để xác nhận.',
+  'bio.enabledTitle': 'Đã bật mở khóa bằng vân tay',
+  'bio.enabledText': 'Hãy khóa kho rồi dùng nút vân tay ở màn hình khóa.',
+  'bio.onText': 'Mở khóa bằng vân tay đang bật trên thiết bị này. Passkey do nơi lưu passkey của bạn giữ (ví dụ Google Password Manager).',
+  'bio.disable': 'Tắt mở khóa bằng vân tay',
+  'bio.disabling': 'Đang tắt…',
+  'bio.removedTitle': 'Đã tắt mở khóa bằng vân tay',
+  'bio.removedText': 'Kho không còn nhận vân tay nữa. Bản thân passkey vẫn còn: hãy mở Google Password Manager (hoặc mục passkey của thiết bị) và xóa passkey "Vault V2" của trang này.',
+  'bio.droppedTitle': 'Mở khóa bằng vân tay đã bị tắt',
+  'bio.droppedText': 'Bạn vừa đổi master nên khóa vân tay cũ đã bị gỡ. Hãy bật lại ở bên dưới.',
+  'bio.errWrong': 'Chưa bật được. Hãy kiểm tra master rồi thử lại.',
+  'bio.errWait': 'Bạn đã gõ sai quá nhiều lần. Bạn có thể thử lại sau {seconds} giây.',
+  'bio.errCancelled': 'Hộp thoại vân tay đã bị hủy hoặc hết giờ. Chưa có gì thay đổi.',
+  'bio.errPrf': 'Nơi lưu passkey này không hỗ trợ tính năng mà mở khóa bằng vân tay cần, nên chưa bật được.',
+  'bio.errLocked': 'Kho đã bị khóa trong lúc cài đặt (trang bị ẩn), nên chưa có gì thay đổi. Hãy thử lại.',
+  'bio.errChanged': 'Kho vừa được thay đổi ở nơi khác trong lúc cài đặt. Chưa có gì thay đổi; hãy thử lại.',
+  'bio.errGeneric': 'Chưa đổi được mở khóa bằng vân tay. Kho không bị thay đổi.',
+  'bio.errMasterShort': 'Hãy gõ master.',
+  'bio.lockButton': 'Mở khóa bằng vân tay',
+  'bio.lockBusy': 'Đang chờ vân tay của bạn…',
+  'bio.lockFailed': 'Vân tay chưa được chấp nhận. Hãy dùng master.',
+  'bio.lockHidden': 'Trang bị ẩn trong lúc hỏi vân tay nên đã hủy. Hãy thử lại.',
+  'bio.lockSetupLocked': 'Kho đã khóa trong lúc cài đặt mở khóa bằng vân tay nên chưa có gì thay đổi. Hãy mở khóa bằng master rồi thử lại.',
+  'bio.need.FAILS': 'Vân tay sai 3 lần liên tiếp. Hãy nhập master.',
+  'bio.need.STALE': 'Đã hơn 30 ngày bạn chưa gõ master. Hãy nhập master bây giờ; sau đó vân tay dùng lại được.',
+  'bio.disableHint': 'Gõ master để tắt. Việc này cũng thay khóa bảo vệ kho, nên passkey bị sao chép hoặc bản sao cũ của kho sẽ không mở được dữ liệu lưu từ bây giờ. Các file sao lưu đã làm vẫn mở được bằng master.',
+  'bio.errWrongOff': 'Chưa tắt được. Hãy kiểm tra master rồi thử lại.',
 };
 
 // ===== src/i18n/en.js =====
@@ -3623,6 +4615,53 @@ const en = {
   'group.none': 'No category ({count})',
   'group.trash': 'Trash ({count})',
   'group.back': 'Back to the vault',
+
+  'bio.rowTitle': 'Fingerprint unlock',
+  'bio.rowOff': 'Off',
+  'bio.rowOn': 'On for this device',
+  'bio.rowChecking': 'Checking this device…',
+  'bio.unsupported.INSECURE': 'Not available: this page is not a secure connection.',
+  'bio.unsupported.NO_API': 'Not available: this browser cannot use passkeys.',
+  'bio.unsupported.NO_PRF': 'Not available: this browser or passkey provider does not support the feature that fingerprint unlock needs (WebAuthn PRF). Use Chrome on Android with Google Password Manager.',
+  'bio.unsupported.NO_PLATFORM': 'Not available: this device has no fingerprint or screen lock set up for passkeys.',
+  'bio.title': 'Fingerprint unlock',
+  'bio.lead': 'Unlock this vault with your fingerprint or screen lock instead of typing the master password. The master password always still works.',
+  'bio.rules': 'The master password is asked again after 3 failed fingerprint tries in a row, while a wait after wrong passwords is running, and at least every 30 days.',
+  'bio.convertTitle': 'First, make a fresh backup',
+  'bio.convertText': 'Turning this on converts your vault to a newer file format in one step, and it cannot be converted back. Backups made from now on use the newer format too; older backup files still restore. Make a fresh backup now, so you can always restore.',
+  'bio.backupNow': 'Make a backup now',
+  'bio.backupAck': 'I made a fresh backup',
+  'bio.masterLabel': 'Master password',
+  'bio.masterHint': 'Type it again to confirm it is you.',
+  'bio.enable': 'Turn on fingerprint unlock',
+  'bio.busy': 'Waiting for your fingerprint…',
+  'bio.stepsHint': 'Your device asks twice: once to create the passkey and once to confirm it.',
+  'bio.enabledTitle': 'Fingerprint unlock is on',
+  'bio.enabledText': 'Lock the vault and use the fingerprint button on the lock screen.',
+  'bio.onText': 'Fingerprint unlock is on for this device. The passkey is kept by your passkey provider (for example Google Password Manager).',
+  'bio.disable': 'Turn off fingerprint unlock',
+  'bio.disabling': 'Turning off…',
+  'bio.removedTitle': 'Fingerprint unlock is off',
+  'bio.removedText': 'The vault no longer accepts the fingerprint. The passkey itself still exists: open Google Password Manager (or your device passkeys) and delete the "Vault V2" passkey for this site.',
+  'bio.droppedTitle': 'Fingerprint unlock was turned off',
+  'bio.droppedText': 'You changed the master password, so the old fingerprint key was removed. Turn it on again below.',
+  'bio.errWrong': 'Could not turn it on. Check the master password and try again.',
+  'bio.errWait': 'You entered a wrong password too many times. You can try again in {seconds} seconds.',
+  'bio.errCancelled': 'The fingerprint prompt was cancelled or timed out. Nothing was changed.',
+  'bio.errPrf': 'This passkey provider does not support the feature fingerprint unlock needs, so it was not turned on.',
+  'bio.errLocked': 'The vault was locked while setting up (the page was hidden), so nothing was changed. Try again.',
+  'bio.errChanged': 'The vault was changed somewhere else while setting up. Nothing was changed; try again.',
+  'bio.errGeneric': 'Fingerprint unlock could not be changed. The vault is unchanged.',
+  'bio.errMasterShort': 'Type the master password.',
+  'bio.lockButton': 'Unlock with fingerprint',
+  'bio.lockBusy': 'Waiting for your fingerprint…',
+  'bio.lockFailed': 'The fingerprint was not accepted. Use your master password.',
+  'bio.lockHidden': 'The page was hidden during the fingerprint prompt, so it was cancelled. Try again.',
+  'bio.lockSetupLocked': 'The vault locked while fingerprint unlock was being set up, so nothing was changed. Unlock with the master password and try again.',
+  'bio.need.FAILS': 'The fingerprint failed 3 times in a row. Enter your master password.',
+  'bio.need.STALE': 'It has been more than 30 days since you typed your master password. Enter it now; the fingerprint works again after that.',
+  'bio.disableHint': 'Type the master password to turn it off. This also replaces the keys that protect your vault, so a copied passkey or an old copy of the vault cannot open anything saved from now on. Backup files you already made still open with the master password.',
+  'bio.errWrongOff': 'Could not turn it off. Check the master password and try again.',
 };
 
 // ===== src/i18n/zh-CN.js =====
@@ -4154,6 +5193,53 @@ const zhCN = {
   'group.none': '无分类 ({count})',
   'group.trash': '回收站 ({count})',
   'group.back': '返回保险库',
+
+  'bio.rowTitle': '指纹解锁',
+  'bio.rowOff': '已关闭',
+  'bio.rowOn': '已在此设备上开启',
+  'bio.rowChecking': '正在检查此设备…',
+  'bio.unsupported.INSECURE': '无法使用：此页面不是安全连接。',
+  'bio.unsupported.NO_API': '无法使用：此浏览器不支持通行密钥。',
+  'bio.unsupported.NO_PRF': '无法使用：此浏览器或通行密钥提供方不支持指纹解锁所需的功能（WebAuthn PRF）。请在 Android 上使用 Chrome 和 Google 密码管理器。',
+  'bio.unsupported.NO_PLATFORM': '无法使用：此设备尚未为通行密钥设置指纹或屏幕锁定。',
+  'bio.title': '指纹解锁',
+  'bio.lead': '用指纹或屏幕锁定来解锁保险库，不必输入主密码。主密码始终可用。',
+  'bio.rules': '连续 3 次指纹失败后、因输错而处于等待期间、以及至少每 30 天，都会再次要求输入主密码。',
+  'bio.convertTitle': '请先做一次新的备份',
+  'bio.convertText': '开启后，保险库会一步转换为较新的文件格式，且无法转回。此后的备份也使用新格式；旧的备份文件仍可恢复。请现在做一次新的备份，以便随时恢复。',
+  'bio.backupNow': '立即备份',
+  'bio.backupAck': '我已做了新的备份',
+  'bio.masterLabel': '主密码',
+  'bio.masterHint': '再次输入以确认是你本人。',
+  'bio.enable': '开启指纹解锁',
+  'bio.busy': '正在等待你的指纹…',
+  'bio.stepsHint': '设备会询问两次：一次创建通行密钥，一次确认。',
+  'bio.enabledTitle': '指纹解锁已开启',
+  'bio.enabledText': '请锁定保险库，然后使用锁屏界面上的指纹按钮。',
+  'bio.onText': '此设备已开启指纹解锁。通行密钥由你的通行密钥提供方保管（例如 Google 密码管理器）。',
+  'bio.disable': '关闭指纹解锁',
+  'bio.disabling': '正在关闭…',
+  'bio.removedTitle': '指纹解锁已关闭',
+  'bio.removedText': '保险库不再接受指纹。通行密钥本身仍然存在：请打开 Google 密码管理器（或设备的通行密钥列表），删除此网站的 "Vault V2" 通行密钥。',
+  'bio.droppedTitle': '指纹解锁已被关闭',
+  'bio.droppedText': '你更改了主密码，旧的指纹密钥已被移除。请在下方重新开启。',
+  'bio.errWrong': '无法开启。请检查主密码后重试。',
+  'bio.errWait': '你输错的次数过多。{seconds} 秒后可再试。',
+  'bio.errCancelled': '指纹提示已取消或超时。未做任何更改。',
+  'bio.errPrf': '此通行密钥提供方不支持指纹解锁所需的功能，因此未能开启。',
+  'bio.errLocked': '设置期间保险库已被锁定（页面被隐藏），未做任何更改。请重试。',
+  'bio.errChanged': '设置期间保险库在别处被修改。未做任何更改；请重试。',
+  'bio.errGeneric': '无法更改指纹解锁。保险库没有变化。',
+  'bio.errMasterShort': '请输入主密码。',
+  'bio.lockButton': '用指纹解锁',
+  'bio.lockBusy': '正在等待你的指纹…',
+  'bio.lockFailed': '指纹未被接受。请使用主密码。',
+  'bio.lockHidden': '指纹提示期间页面被隐藏，已取消。请重试。',
+  'bio.lockSetupLocked': '设置指纹解锁期间保险库被锁定，未做任何更改。请用主密码解锁后重试。',
+  'bio.need.FAILS': '指纹连续失败 3 次。请输入主密码。',
+  'bio.need.STALE': '你已超过 30 天没有输入主密码。请现在输入；之后指纹即可再次使用。',
+  'bio.disableHint': '输入主密码以关闭。这也会更换保护保险库的密钥，因此被复制的通行密钥或保险库的旧副本无法打开此后保存的任何内容。你已做的备份文件仍可用主密码打开。',
+  'bio.errWrongOff': '无法关闭。请检查主密码后重试。',
 };
 
 // ===== src/i18n/i18n.js =====
@@ -4660,6 +5746,7 @@ function generatePassword(opts) {
 
 
 
+
 const TRANSFER_HOLD_MS = 5 * 60 * 1000; // a chosen file / a prepared share file is dropped after this
 const BLOB_REVOKE_MS = 60 * 1000; // a download URL lives this long
 const BK_MIN_CHARS = 12; // plan 5f
@@ -4727,12 +5814,21 @@ const openBackupFile = async (bytes, password, context) => {
   } catch {
     throw new BackupError('WRONG_PASSWORD');
   }
-  const key = await deriveVaultKey(secret, parsed.salt, parsed.iterations);
+  // Version 1 file: the key from the password opens the body. Version 2 file: it unwraps the data key from the PASSWORD slot.
+  const kek = await deriveVaultKey(secret, parsed.salt, parsed.iterations);
   let plain;
+  let raw = null;
   try {
+    let key = kek;
+    if (parsed.version === 2) {
+      raw = await unwrapWithKek(parsed, kek);
+      key = await importDek(raw);
+    }
     plain = await decryptContainer(key, parsed);
   } catch {
     throw new BackupError('WRONG_PASSWORD');
+  } finally {
+    if (raw) wipeBytes(raw);
   }
   try {
     return { model: parseModel(plain), info: { type: parsed.type, rev: parsed.rev, createdAt: parsed.createdAt, vaultId: parsed.vaultId } };
@@ -4793,12 +5889,18 @@ const createShareFile = async ({ model, itemIds, password }) => {
     throw new BackupError('BAD_SECRET');
   }
   const salt = randomBytes(16);
-  const key = await deriveVaultKey(secret, salt, KDF_ITERATIONS);
+  const vaultId = randomBytes(16);
+  const kek = await deriveVaultKey(secret, salt, KDF_ITERATIONS);
+  // A share file gets its own data key and key epoch; it carries the PASSWORD slot only.
+  const raw = newDekBytes();
   try {
-    const bytes = await encryptContainer(key, { type: CONTAINER_TYPE.SHARE, iterations: KDF_ITERATIONS, salt, vaultId: randomBytes(16), rev: 0, createdAt: 0, plaintext });
+    const pwSlot = await buildPasswordSlot({ kek, salt, iterations: KDF_ITERATIONS, rawDek: raw, vaultId });
+    const dek = await importDek(raw);
+    const bytes = await encryptContainerV2(dek, { type: CONTAINER_TYPE.SHARE, vaultId, keyEpoch: randomBytes(16), rev: 0, createdAt: 0, slots: [pwSlot], plaintext });
     return { bytes, count: items.length };
   } finally {
     wipeBytes(plaintext);
+    wipeBytes(raw);
   }
 };
 
@@ -5460,10 +6562,490 @@ function pwStart(hooks) {
   };
 }
 
+// ===== src/webauthn.js =====
+// WebAuthn glue for fingerprint unlock (phase 2 design, P2): feature detection, passkey creation with the PRF extension,
+// PRF evaluation, and the best-effort "this credential is gone" signal. No vault data passes through here, only credential
+// ids, a random PRF salt and the 32-byte PRF output; the caller wipes the output. rp.id is left to the browser, which uses the
+// page's host (hplog.github.io in production). Nothing here stores anything.
+
+
+const WA_PRF_LEN = 32;
+const WA_TIMEOUT_MS = 120000;
+const WA_ALGS = [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }]; // ES256, RS256
+
+const WA_MESSAGES = Object.freeze({
+  UNSUPPORTED: 'Fingerprint unlock is not supported here',
+  CANCELLED: 'The fingerprint prompt was cancelled or timed out',
+  PRF_UNSUPPORTED: 'This passkey provider does not support the PRF extension',
+  FAILED: 'The passkey operation failed',
+});
+
+class WebAuthnError extends Error {
+  constructor(code) {
+    super(WA_MESSAGES[code] || WA_MESSAGES.FAILED);
+    this.name = 'WebAuthnError';
+    this.code = WA_MESSAGES[code] ? code : 'FAILED';
+  }
+}
+
+const waB64url = (bytes) => toBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+function waMap(e) {
+  if (e instanceof WebAuthnError) return e;
+  const name = e && e.name;
+  if (name === 'NotAllowedError' || name === 'AbortError') return new WebAuthnError('CANCELLED');
+  return new WebAuthnError('FAILED');
+}
+
+/**
+ * Can this browser do fingerprint unlock? Needs a secure context, the WebAuthn API, getClientCapabilities() reporting
+ * the PRF extension, and a user-verifying platform authenticator when the browser reports that capability.
+ * @returns {Promise<{supported: boolean, reason?: 'INSECURE'|'NO_API'|'NO_PRF'|'NO_PLATFORM'}>}
+ */
+const detectSupport = async () => {
+  try {
+    if (typeof window === 'undefined' || !window.isSecureContext) return { supported: false, reason: 'INSECURE' };
+    const PK = window.PublicKeyCredential;
+    if (!PK || !navigator.credentials) return { supported: false, reason: 'NO_API' };
+    if (typeof PK.getClientCapabilities !== 'function') return { supported: false, reason: 'NO_PRF' };
+    const caps = await PK.getClientCapabilities();
+    if (!caps || caps['extension:prf'] !== true) return { supported: false, reason: 'NO_PRF' };
+    if (caps.userVerifyingPlatformAuthenticator === false) return { supported: false, reason: 'NO_PLATFORM' };
+    return { supported: true };
+  } catch {
+    return { supported: false, reason: 'NO_API' };
+  }
+};
+
+function waPrfOutput(cred) {
+  const ext = cred && typeof cred.getClientExtensionResults === 'function' ? cred.getClientExtensionResults() : null;
+  const first = ext && ext.prf && ext.prf.results && ext.prf.results.first;
+  if (!first) return null;
+  const view = first instanceof ArrayBuffer ? new Uint8Array(first) : ArrayBuffer.isView(first) ? new Uint8Array(first.buffer, first.byteOffset, first.byteLength) : null;
+  if (!view || view.length !== WA_PRF_LEN) return null;
+  const out = view.slice();
+  view.fill(0); // best effort: clear the browser's copy as well
+  return out;
+}
+
+/**
+ * Asks the authenticator to evaluate the PRF for one of the given credentials. Returns the credential that answered and its
+ * 32-byte output (the caller wipes it). Throws WebAuthnError: CANCELLED (refused, timed out, aborted), PRF_UNSUPPORTED, FAILED.
+ * @param {{credId: Uint8Array, prfSalt: Uint8Array}[]} credentials
+ * @param {{signal?: AbortSignal}} [opts]
+ */
+const evaluatePrf = async (credentials, opts = {}) => {
+  if (!Array.isArray(credentials) || credentials.length === 0) throw new WebAuthnError('FAILED');
+  const evalByCredential = {};
+  for (const c of credentials) evalByCredential[waB64url(c.credId)] = { first: c.prfSalt };
+  let cred;
+  try {
+    cred = await navigator.credentials.get({
+      publicKey: {
+        challenge: randomBytes(32),
+        allowCredentials: credentials.map((c) => ({ type: 'public-key', id: c.credId })),
+        userVerification: 'required',
+        timeout: WA_TIMEOUT_MS,
+        extensions: { prf: { evalByCredential } },
+      },
+      signal: opts.signal,
+    });
+  } catch (e) {
+    throw waMap(e);
+  }
+  if (!cred) throw new WebAuthnError('FAILED');
+  const prf = waPrfOutput(cred);
+  if (!prf) throw new WebAuthnError('PRF_UNSUPPORTED');
+  return { credId: new Uint8Array(cred.rawId.slice(0)), prf };
+};
+
+/**
+ * Creates a passkey for this vault and evaluates the PRF once with a fresh random salt. Two prompts (create, then get).
+ * No personal data: a random user handle and a generic name. excludeCredIds keeps an existing passkey from being created twice.
+ * @returns {Promise<{credId: Uint8Array, prfSalt: Uint8Array, prf: Uint8Array}>}
+ */
+const createPrfCredential = async (opts = {}) => {
+  const prfSalt = randomBytes(32);
+  let created;
+  try {
+    created = await navigator.credentials.create({
+      publicKey: {
+        rp: { name: 'Vault V2' },
+        user: { id: randomBytes(16), name: 'Vault V2', displayName: 'Vault V2' },
+        challenge: randomBytes(32),
+        pubKeyCredParams: WA_ALGS,
+        authenticatorSelection: { authenticatorAttachment: 'platform', residentKey: 'required', requireResidentKey: true, userVerification: 'required' },
+        attestation: 'none',
+        timeout: WA_TIMEOUT_MS,
+        excludeCredentials: (opts.excludeCredIds || []).map((id) => ({ type: 'public-key', id })),
+        extensions: { prf: {} },
+      },
+      signal: opts.signal,
+    });
+  } catch (e) {
+    throw waMap(e);
+  }
+  if (!created) throw new WebAuthnError('FAILED');
+  const ext = typeof created.getClientExtensionResults === 'function' ? created.getClientExtensionResults() : null;
+  if (!ext || !ext.prf || ext.prf.enabled !== true) throw new WebAuthnError('PRF_UNSUPPORTED');
+  const credId = new Uint8Array(created.rawId.slice(0));
+  const got = await evaluatePrf([{ credId, prfSalt }], opts);
+  return { credId, prfSalt, prf: got.prf };
+};
+
+/** Best effort: tells the browser (and so the passkey provider) that this credential no longer exists. Never throws. */
+const signalCredentialRemoved = async (credId) => {
+  try {
+    const PK = window.PublicKeyCredential;
+    if (PK && typeof PK.signalUnknownCredential === 'function') {
+      await PK.signalUnknownCredential({ rpId: location.hostname, credentialId: waB64url(credId) });
+      return true;
+    }
+  } catch { /* best effort */ }
+  return false;
+};
+
+// ===== src/ui/biometric.js =====
+// Fingerprint unlock screens (phase 2 design, P2): the Settings row and its page (turn on, turn off), and the button on the
+// lock screen. The session decides everything about keys and rules; this file only runs the passkey ceremony and shows the
+// result. All text goes through textContent / i18n keys. The ceremony for unlocking runs while the vault is still locked.
+
+
+
+
+
+let bioSupportPromise = null;
+let bioNote = null; // a message for the next screen: 'dropped' (master changed), 'setup-locked' (locked while setting up)
+const bioNoteSubs = new Set();
+let bioSupportValue = null;
+
+/** One detection per page load; later callers get the same answer. */
+function bioSupport() {
+  if (!bioSupportPromise) {
+    bioSupportPromise = detectSupport().then((r) => {
+      bioSupportValue = r;
+      return r;
+    });
+  }
+  return bioSupportPromise;
+}
+
+/** Leaves a one-time message for the screen that follows (the lock screen listens, so it shows at once). */
+function bioSetNote(note) {
+  bioNote = note;
+  for (const cb of [...bioNoteSubs]) cb();
+}
+
+/** The result of the detection if it has finished, else null. */
+const bioSupportNow = () => bioSupportValue;
+
+const bioReasonKey = (reason) => 'bio.unsupported.' + (['INSECURE', 'NO_API', 'NO_PRF', 'NO_PLATFORM'].includes(reason) ? reason : 'NO_API');
+
+/** Records that the page was hidden while `run` was waiting, so a refused ceremony in that case is not counted as a failed fingerprint. */
+async function bioWatchHidden(run) {
+  let hidden = document.visibilityState === 'hidden';
+  const onChange = () => { if (document.visibilityState === 'hidden') hidden = true; };
+  document.addEventListener('visibilitychange', onChange);
+  try {
+    return { value: await run(), hidden };
+  } catch (e) {
+    return { error: e, hidden };
+  } finally {
+    document.removeEventListener('visibilitychange', onChange);
+  }
+}
+
+/* ------------------------------------------------------------------ Settings row */
+
+/** The "Fingerprint unlock" row of the Security card: opens the page, or is disabled with the reason when this device cannot do it. */
+function bioSettingsRow(app, openPage) {
+  const sub = uiEl('span', { cls: 'row-sub' });
+  const button = uiEl('button', { type: 'button', cls: 'row', on: { click: () => openPage() } }, uiIcon('key'), uiEl('span', { cls: 'row-main' }, uiEl('span', { cls: 'row-title', k: 'bio.rowTitle' }), sub), uiIcon('chevr', 'ic-end'));
+  const li = uiEl('li', null, button);
+  function paint() {
+    const s = bioSupportNow();
+    if (s === null) {
+      uiSetText(sub, 'bio.rowChecking');
+      button.disabled = true;
+    } else if (!s.supported) {
+      uiSetText(sub, bioReasonKey(s.reason));
+      button.disabled = true;
+    } else {
+      const sec = app.session.getSecurity();
+      uiSetText(sub, sec && sec.prfCount > 0 ? 'bio.rowOn' : 'bio.rowOff');
+      button.disabled = false;
+    }
+  }
+  paint();
+  if (bioSupportNow() === null) bioSupport().then(paint);
+  return li;
+}
+
+/* ------------------------------------------------------------------ Settings page */
+
+function bioView(app) {
+  const session = app.session;
+  let alive = true;
+  let busy = false;
+  let paintedKey = '';
+
+  const notice = wgBanner({ kind: 'info', icon: 'info', titleKey: 'bio.droppedTitle', textKey: 'bio.droppedText', hidden: true });
+  const done = wgBanner({ kind: 'info', icon: 'check', withTitle: true, hidden: true });
+  const unsupported = wgBanner({ kind: 'warn', icon: 'alert', role: 'status', hidden: true });
+  const lead = uiEl('p', { cls: 'lead', k: 'bio.lead' });
+  const rules = uiEl('p', { cls: 'hint', k: 'bio.rules' });
+
+  // Off state
+  const convert = wgBanner({ kind: 'warn', icon: 'alert', titleKey: 'bio.convertTitle', textKey: 'bio.convertText', actions: true, hidden: true });
+  convert.actions.appendChild(wgButton({ key: 'bio.backupNow', icon: 'download', on: { click: () => app.openSettings('backupOut') } }).root);
+  const ack = wgCheck('bio.backupAck', () => recheck());
+  const ackRow = ack.root;
+  const master = wgSecretField({ name: 'biomaster', labelKey: 'bio.masterLabel', hintKey: 'bio.masterHint' });
+  const fail = wgBanner({ kind: 'danger', icon: 'alert', role: 'alert', hidden: true });
+  const enable = wgButton({ key: 'bio.enable', icon: 'key', cls: 'btn--primary', type: 'submit', disabled: true });
+  const stepsHint = uiEl('p', { cls: 'hint', k: 'bio.stepsHint' });
+  const offForm = uiEl('form', { cls: 'stack', novalidate: true, autocomplete: 'off' }, master.root, fail.root, uiEl('div', { cls: 'btn-row' }, enable.root), stepsHint);
+
+  // On state
+  const onText = uiEl('p', { k: 'bio.onText' });
+  const offMaster = wgSecretField({ name: 'biooffmaster', labelKey: 'bio.masterLabel', hintKey: 'bio.disableHint' });
+  const disable = wgButton({ key: 'bio.disable', icon: 'trash', cls: 'btn--danger' });
+  const offFail = wgBanner({ kind: 'danger', icon: 'alert', role: 'alert', hidden: true });
+  const onBox = uiEl('div', { cls: 'stack' }, onText, offMaster.root, offFail.root, uiEl('div', { cls: 'btn-row' }, disable.root));
+
+  const root = uiEl('div', { cls: 'pane-inner' }, notice.root, done.root, lead, unsupported.root, convert.root, ackRow, offForm, onBox, rules);
+
+  function state() {
+    const sup = bioSupportNow();
+    const sec = session.getSecurity();
+    if (sup === null) return 'checking';
+    if (!sup.supported) return 'unsupported';
+    if (!sec) return 'closed';
+    return sec.prfCount > 0 ? 'on' : (sec.version === 2 ? 'off2' : 'off1');
+  }
+
+  function recheck() {
+    if (!alive) return;
+    const st = state();
+    const needAck = st === 'off1';
+    enable.root.disabled = busy || (st !== 'off1' && st !== 'off2') || master.input.value.length === 0 || (needAck && !ack.input.checked);
+    master.setDisabled(busy);
+    ack.input.disabled = busy;
+    disable.root.disabled = busy || offMaster.input.value.length === 0;
+    offMaster.setDisabled(busy);
+    uiSetText(enable.label, busy ? 'bio.busy' : 'bio.enable');
+  }
+
+  function paint() {
+    if (!alive) return;
+    const st = state();
+    const key = st;
+    if (key !== paintedKey) {
+      paintedKey = key;
+      const off = st === 'off1' || st === 'off2';
+      convert.root.hidden = st !== 'off1';
+      ackRow.hidden = st !== 'off1';
+      offForm.hidden = !off;
+      onBox.hidden = st !== 'on';
+      rules.hidden = st === 'unsupported' || st === 'checking';
+      unsupported.root.hidden = st !== 'unsupported';
+      if (st === 'unsupported') unsupported.show(bioReasonKey(bioSupportNow().reason));
+    }
+    recheck();
+  }
+
+  master.input.addEventListener('input', recheck);
+  offMaster.input.addEventListener('input', recheck);
+
+  offForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    recheck();
+    if (enable.root.disabled) return;
+    const value = master.input.value;
+    master.clear(); // the master leaves the page the moment it is submitted
+    fail.hide();
+    done.hide();
+    notice.root.hidden = true;
+    busy = true;
+    recheck();
+    let made = null;
+    const r = await session.enablePrf(value, async () => {
+      made = await createPrfCredential();
+      return made;
+    });
+    busy = false;
+    if (!r.ok && made) signalCredentialRemoved(made.credId); // a passkey was created but not used: tell the provider it is not wanted (best effort)
+    if (!alive) {
+      if (r.code === 'LOCKED') bioSetNote('setup-locked'); // the view is gone: the lock screen tells the person
+      return;
+    }
+    paintedKey = '';
+    paint();
+    if (r.ok) {
+      uiSetText(done.title, 'bio.enabledTitle');
+      done.show('bio.enabledText');
+      uiFocus(done.root);
+      return;
+    }
+    if (r.code === 'NOT_OPEN') return;
+    if (r.code === 'WRONG_PASSWORD' || r.code === 'WAIT') {
+      const secs = Math.ceil((r.waitMs || 0) / 1000);
+      if (secs > 0) fail.show('bio.errWait', { seconds: { $n: secs } });
+      else fail.show('bio.errWrong');
+    } else if (r.code === 'CANCELLED') fail.show('bio.errCancelled');
+    else if (r.code === 'PRF_UNSUPPORTED') fail.show('bio.errPrf');
+    else if (r.code === 'LOCKED') fail.show('bio.errLocked');
+    else if (['CONFLICT', 'MASTER_CHANGED', 'MISSING'].includes(r.code)) fail.show('bio.errChanged', undefined, r.code);
+    else fail.show('bio.errGeneric', undefined, r.code);
+    uiFocus(master.input);
+  });
+
+  disable.root.addEventListener('click', async () => {
+    if (busy || offMaster.input.value.length === 0) return;
+    const value = offMaster.input.value;
+    offMaster.clear(); // the master leaves the page the moment it is submitted
+    busy = true;
+    offFail.hide();
+    done.hide();
+    disable.root.disabled = true;
+    uiSetText(disable.label, 'bio.disabling');
+    const r = await session.disablePrf(value);
+    busy = false;
+    uiSetText(disable.label, 'bio.disable');
+    if (!alive) return;
+    paintedKey = '';
+    paint();
+    if (r.ok) {
+      for (const id of r.removed || []) signalCredentialRemoved(id); // best effort; the page still tells the person to delete it
+      uiSetText(done.title, 'bio.removedTitle');
+      done.show('bio.removedText');
+      uiFocus(done.root);
+    } else if (r.code === 'WRONG_PASSWORD' || r.code === 'WAIT') {
+      const secs = Math.ceil((r.waitMs || 0) / 1000);
+      if (secs > 0) offFail.show('bio.errWait', { seconds: { $n: secs } });
+      else offFail.show('bio.errWrongOff');
+      recheck();
+    } else if (r.code !== 'NOT_OPEN') {
+      offFail.show(['CONFLICT', 'MASTER_CHANGED', 'MISSING'].includes(r.code) ? 'bio.errChanged' : 'bio.errGeneric', undefined, r.code);
+    }
+  });
+
+  if (bioNote === 'dropped') {
+    notice.root.hidden = false;
+    bioNote = null;
+  }
+  paint();
+  if (bioSupportNow() === null) bioSupport().then(() => { paintedKey = ''; paint(); });
+  return {
+    root,
+    titleKey: 'bio.title',
+    focus() { if (state() === 'off1' || state() === 'off2') uiFocus(master.input); },
+    refresh() { paint(); },
+    destroy() { alive = false; },
+  };
+}
+
+/* ------------------------------------------------------------------ lock screen */
+
+/**
+ * The fingerprint button of the lock screen. It appears only when this device supports it, the vault has a passkey slot, and
+ * the session's rules allow it now (otherwise a short line says the master is needed). refresh() is cheap and safe to call often.
+ */
+function bioLockControl(ctx) {
+  const session = ctx.session;
+  let alive = true;
+  let busy = false;
+  let running = false;
+  let again = false;
+  let allowed = false;
+  const button = wgButton({ key: 'bio.lockButton', icon: 'key', cls: 'btn--block', on: { click: () => go() } });
+  const note = wgBanner({ kind: 'info', icon: 'info', hidden: true });
+  const err = wgBanner({ kind: 'warn', icon: 'alert', role: 'alert', hidden: true });
+  const root = uiEl('div', { cls: 'stack', hidden: true }, note.root, err.root, button.root);
+
+  function paintBusy() {
+    uiSetText(button.label, busy ? 'bio.lockBusy' : 'bio.lockButton');
+    button.root.disabled = busy || !allowed;
+  }
+
+  async function refresh() {
+    if (!alive) return;
+    if (running) { again = true; return; }
+    running = true;
+    try {
+      do {
+        again = false;
+        const sup = await bioSupport();
+        const info = sup.supported ? await session.getLockInfo() : { prf: [], policy: { allowed: false, reason: 'NONE' } };
+        if (!alive) return;
+        const has = sup.supported && info.prf.length > 0;
+        allowed = has && info.policy.allowed;
+        button.root.hidden = !allowed;
+        if (has && !info.policy.allowed && (info.policy.reason === 'FAILS' || info.policy.reason === 'STALE')) note.show('bio.need.' + info.policy.reason);
+        else note.hide();
+        if (bioNote === 'setup-locked') {
+          err.show('bio.lockSetupLocked');
+          bioNote = null;
+        }
+        root.hidden = !(allowed || !note.root.hidden || !err.root.hidden);
+        paintBusy();
+      } while (again && alive);
+    } finally {
+      running = false;
+    }
+  }
+
+  async function go() {
+    if (busy || !allowed || session.getState() !== 'DaKhoa') return;
+    busy = true;
+    err.hide();
+    paintBusy();
+    try {
+      const info = await session.getLockInfo();
+      if (!alive) return;
+      if (!info.policy.allowed || info.prf.length === 0) return;
+      const res = await bioWatchHidden(() => evaluatePrf(info.prf));
+      if (!alive) {
+        if (res.value) wipeBytes(res.value.prf);
+        return;
+      }
+      if (res.error) {
+        // A ceremony that was cut short because the page went to the background is not a wrong fingerprint.
+        if (res.hidden) err.show('bio.lockHidden');
+        else {
+          await session.notePrfFailure();
+          err.show('bio.lockFailed');
+        }
+        return;
+      }
+      const { credId, prf } = res.value;
+      if (document.visibilityState === 'hidden') {
+        wipeBytes(prf); // never open the vault while the page is in the background
+        err.show('bio.lockHidden');
+        return;
+      }
+      const r = await session.unlockWithPrf(credId, prf);
+      if (!alive) return;
+      if (!r.ok && r.code !== 'CANCELLED' && r.code !== 'BAD_STATE' && r.code !== 'MASTER_REQUIRED') err.show('bio.lockFailed');
+    } finally {
+      busy = false;
+      if (alive) {
+        paintBusy();
+        refresh();
+      }
+    }
+  }
+
+  bioNoteSubs.add(refresh);
+  refresh();
+  return { root, refresh, destroy() { alive = false; bioNoteSubs.delete(refresh); } };
+}
+
 // ===== src/ui/gate.js =====
 // Screens shown before the vault is open: loading, welcome, create, lock (with backoff countdown),
 // forgot master, delete vault, vault missing, storage error. Each factory returns
 // {root, update(status), focus(), destroy()}; the app controller owns mounting and state changes.
+
 
 
 
@@ -5641,6 +7223,7 @@ function gtLockView(ctx) {
   const submit = wgButton({ key: 'lock.submit', icon: 'unlock', cls: 'btn--primary btn--block', type: 'submit' });
   const forgot = uiEl('button', { type: 'button', cls: 'link-btn', k: 'lock.forgot', on: { click: () => ctx.go('forgot') } });
   const form = uiEl('form', { cls: 'stack', novalidate: true, autocomplete: 'off' }, master.root, submit.root);
+  const bio = bioLockControl(ctx); // the fingerprint button; shown only when the session allows it
   // A file chosen before the lock (or while locked) waits here for up to 5 minutes (plan 5b).
   const pending = wgBanner({ kind: 'info', icon: 'file', withTitle: true, textKey: 'pending.text', hidden: true, actions: true });
   pending.actions.appendChild(wgButton({ key: 'pending.drop', on: { click: () => ctx.transfer.clearPendingFile() } }).root);
@@ -5682,7 +7265,7 @@ function gtLockView(ctx) {
     waitHint.hidden = !waiting;
     master.setDisabled(busy || waiting);
     submit.root.disabled = busy || waiting;
-    if (wasWaiting && !waiting) uiFocus(master.input);
+    if (wasWaiting && !waiting) { uiFocus(master.input); bio.refresh(); }
     wasWaiting = waiting;
   }
 
@@ -5703,14 +7286,15 @@ function gtLockView(ctx) {
     if (!submit.root.disabled) uiFocus(master.input);
   });
 
-  const root = gtGate(lang.root, title, pending.root, rollbackBanner.root, err.root, waitBanner.root, countdown, waitHint, form, uiEl('div', { cls: 'btn-row' }, forgot));
+  const root = gtGate(lang.root, title, pending.root, rollbackBanner.root, err.root, waitBanner.root, countdown, waitHint, bio.root, form, uiEl('div', { cls: 'btn-row' }, forgot));
   paint();
   paintPending();
   return gtView(root, {
-    update: paint,
+    update() { paint(); bio.refresh(); },
     focus: () => { if (!master.input.disabled) uiFocus(master.input); },
     destroy() {
       alive = false;
+      bio.destroy();
       offPending();
       if (timerId !== null) { clearInterval(timerId); timerId = null; }
     },
@@ -8547,6 +10131,7 @@ function trView(app) {
 
 
 
+
 const SH_TABS = ['list', 'gen', 'health', 'settings'];
 const SH_THEMES = [['light', 'sun', 'theme.light'], ['dark', 'moon', 'theme.dark']];
 const SH_LANGS = [['vi', 'lang.vi'], ['en', 'lang.en'], ['zh-CN', 'lang.zh']];
@@ -8688,6 +10273,7 @@ function shSettingsPane(ctx, app) {
     backupIn: () => xfImportView(app),
     share: () => xfShareView(app),
     changeMaster: () => xfMasterView(app),
+    biometric: () => bioView(app),
     delete: () => gtDeleteView(ctx, { embedded: true, onCancel: () => show(null), onBackup: () => show('backupOut') }),
   };
 
@@ -8713,7 +10299,7 @@ function shSettingsPane(ctx, app) {
         'section',
         { cls: 'card' },
         uiEl('h2', { cls: 'card-title', k: 'settings.securityTitle' }),
-        uiEl('ul', null, shLink('key', 'settings.changeMaster', uiEl('span', { cls: 'row-sub', k: 'settings.changeMasterSub' }), () => show('changeMaster'))),
+        uiEl('ul', null, shLink('key', 'settings.changeMaster', uiEl('span', { cls: 'row-sub', k: 'settings.changeMasterSub' }), () => show('changeMaster')), bioSettingsRow(app, () => show('biometric'))),
         uiEl('p', { cls: 'hint', k: 'settings.autoLock' }),
       ),
       uiEl(
@@ -8884,7 +10470,7 @@ function shShellView(ctx) {
       notices.flash('form.saved');
       detail.focusHeading();
     },
-    /** Opens Settings (null) or one of its sub pages: categories, backupOut, backupIn, share, changeMaster, delete. */
+    /** Opens Settings (null) or one of its sub pages: categories, backupOut, backupIn, share, changeMaster, biometric, delete. */
     openSettings(next) {
       if (!app.canLeaveForm()) return;
       settings.show(next);
@@ -8929,7 +10515,13 @@ function shShellView(ctx) {
       ctx.reminder.snoozed = null;
       ctx.transfer.setMasterChanged(true);
       notices.flash('master.done');
-      settings.show(null);
+      const note = ctx.session.takeMasterChangeNote();
+      if (note && note.droppedPrf) {
+        bioSetNote('dropped'); // fingerprint unlock was turned off by the change: offer to turn it on again
+        settings.show('biometric');
+      } else {
+        settings.show(null);
+      }
       updateReminder();
     },
     /** "Later" on the backup reminder: that reason stays quiet until it changes. */

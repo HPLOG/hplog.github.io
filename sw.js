@@ -5,7 +5,7 @@
 'use strict';
 
 const PREFIX = 'vault-v2-a7f3c91e-';
-const INDEX_SHA256 = '82e6a35a7848d872176fb67540275d6df3287ad8547c76cc4ae133e7874bedf4';
+const INDEX_SHA256 = 'f7aff5d608548d7c40a4ea7b6146c1956613577f963fffaca7cc233cf8a94af3';
 const CACHE_NAME = PREFIX + INDEX_SHA256.slice(0, 12);
 const INDEX_PATH = '/index.html';
 const ALLOWLIST = ['/', '/index.html', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png', '/icon-maskable-512.png', '/apple-touch-icon.png'];
