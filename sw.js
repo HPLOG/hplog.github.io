@@ -5,7 +5,7 @@
 'use strict';
 
 const PREFIX = 'vault-v2-a7f3c91e-';
-const INDEX_SHA256 = 'f7aff5d608548d7c40a4ea7b6146c1956613577f963fffaca7cc233cf8a94af3';
+const INDEX_SHA256 = '87a1dd23c69e7c17d51cc326d9089675efd7e652bcebe20fdab384b03725ded1';
 const CACHE_NAME = PREFIX + INDEX_SHA256.slice(0, 12);
 const INDEX_PATH = '/index.html';
 const ALLOWLIST = ['/', '/index.html', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png', '/icon-maskable-512.png', '/apple-touch-icon.png'];
@@ -65,4 +65,6 @@ self.addEventListener('fetch', (event) => {
 // The page asks for the switch only after it locked the vault; a new version never takes over by itself.
 self.addEventListener('message', (event) => {
   if (event.data === 'skipWaiting') self.skipWaiting();
+  // Informational (About card): the page asks which index.html this worker pinned; the answer goes back on the page's own port.
+  else if (event.data === 'indexSha256' && event.ports && event.ports[0]) event.ports[0].postMessage(INDEX_SHA256);
 });
