@@ -2,11 +2,13 @@
 <html lang="vi">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-oW32bJ7b2B3sjw1lUGPXR+Vmr44U7FLOjtKkEDMqZ2w='; style-src 'sha256-OI/Lc2BENVgwSBsE82NAGj6NsUcNdDEWC4RpWY2hazw='; img-src 'none'; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; require-trusted-types-for 'script'; trusted-types 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-+K/hTvM6AWYfIZ/KDdNcTP/aIkZBWZzUByp7TTNUymg='; style-src 'sha256-OI/Lc2BENVgwSBsE82NAGj6NsUcNdDEWC4RpWY2hazw='; img-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; require-trusted-types-for 'script'; trusted-types vault-sw; worker-src 'self'; manifest-src 'self'">
 <meta name="theme-color" media="(prefers-color-scheme: light)" content="#E9F0FB">
 <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0A1424">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="referrer" content="no-referrer">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <title>Vault V2</title>
 <style>
 /* Vault V2 stylesheet, mockup variant B "Kinh ro" (glass on most panels and cards, stronger gradient).
@@ -2858,6 +2860,12 @@ const vi = {
   'clip.failText': 'Mật khẩu bạn sao chép có thể vẫn còn trong clipboard.',
   'clip.clearNow': 'Xóa clipboard ngay',
   'clip.copyFail': 'Không sao chép được. Trình duyệt không cho truy cập clipboard.',
+  'pwa.updateTitle': 'Có phiên bản mới',
+  'pwa.updateText': 'Tải lại để dùng phiên bản mới. Kho sẽ được khóa trước khi tải lại; dữ liệu không bị mất.',
+  'pwa.reload': 'Tải lại',
+  'pwa.later': 'Để sau',
+  'pwa.failed': 'Chưa cài được bản cập nhật. Bạn vẫn dùng bình thường phiên bản hiện tại; ứng dụng sẽ thử lại sau.',
+  'pwa.dismiss': 'Đã hiểu',
 
   'draft.title': 'Có bản nháp chưa lưu',
   'draft.textNew': 'Bạn đang thêm một mục mới thì kho khóa. Khôi phục bản nháp để làm tiếp?',
@@ -3383,6 +3391,12 @@ const en = {
   'clip.failText': 'The password you copied may still be in the clipboard.',
   'clip.clearNow': 'Clear clipboard now',
   'clip.copyFail': 'Could not copy. The browser did not allow access to the clipboard.',
+  'pwa.updateTitle': 'A new version is available',
+  'pwa.updateText': 'Reload to use the new version. The vault is locked first; your data is not lost.',
+  'pwa.reload': 'Reload',
+  'pwa.later': 'Later',
+  'pwa.failed': 'The update could not be installed. The current version keeps working; the app will try again later.',
+  'pwa.dismiss': 'Got it',
 
   'draft.title': 'You have an unsaved draft',
   'draft.textNew': 'You were adding a new item when the vault locked. Restore the draft to continue?',
@@ -3908,6 +3922,12 @@ const zhCN = {
   'clip.failText': '你复制的密码可能仍在剪贴板中。',
   'clip.clearNow': '立即清除剪贴板',
   'clip.copyFail': '无法复制。浏览器不允许访问剪贴板。',
+  'pwa.updateTitle': '有新版本',
+  'pwa.updateText': '重新加载以使用新版本。加载前会先锁定保险库，数据不会丢失。',
+  'pwa.reload': '重新加载',
+  'pwa.later': '稍后',
+  'pwa.failed': '未能安装更新。当前版本仍可正常使用，应用稍后会再试。',
+  'pwa.dismiss': '知道了',
 
   'draft.title': '有未保存的草稿',
   'draft.textNew': '保险库锁定时你正在添加新条目。要恢复草稿并继续吗？',
@@ -5308,6 +5328,136 @@ function cbnView(clipboard) {
   clipboard.onChange(paint);
   paint(clipboard.getState());
   return { root };
+}
+
+// ===== src/ui/pwabanner.js =====
+// Banners for the offline app: "new version available" (the person decides when to reload) and "update could not be installed".
+// They belong to the app frame, so they show on the lock screen too. All text goes in through i18n keys.
+
+
+
+const pwButton = (key, cls, onClick) => uiEl('button', { type: 'button', cls: 'btn' + (cls ? ' ' + cls : ''), on: { click: onClick } }, uiEl('span', { k: key }));
+
+/** onReload: called when the person clicks "Reload"; the caller locks the vault and reloads. */
+function pwView(onReload) {
+  const update = wgBanner({ kind: 'info', icon: 'refresh', titleKey: 'pwa.updateTitle', textKey: 'pwa.updateText', flat: true, hidden: true, actions: true });
+  const reload = pwButton('pwa.reload', 'btn--primary', () => {
+    reload.disabled = true; // one click is enough; the page reloads in a moment
+    onReload();
+  });
+  update.actions.append(reload, pwButton('pwa.later', '', () => update.hide()));
+
+  const failed = wgBanner({ kind: 'warn', icon: 'alert', role: 'alert', textKey: 'pwa.failed', flat: true, hidden: true, actions: true });
+  failed.actions.append(pwButton('pwa.dismiss', '', () => failed.hide()));
+
+  return {
+    root: uiEl('div', { cls: 'banners' }, update.root, failed.root),
+    showUpdate() {
+      reload.disabled = false;
+      update.show();
+    },
+    showFailed() {
+      failed.show();
+    },
+  };
+}
+
+// ===== src/pwa.js =====
+// Service worker registration and the "new version" flow. This is the only module that touches navigator.serviceWorker.
+// A new version never takes over by itself: the page shows a banner, and only the person's click locks the vault,
+// asks the waiting worker to take over (postMessage) and reloads once the new worker controls the page.
+const PW_SCRIPT = '/sw.js';
+const PW_RELOAD_FALLBACK_MS = 4000;
+const PW_POLICY = 'vault-sw';
+
+/**
+ * register() is a Trusted Types sink and the CSP says require-trusted-types-for 'script', so the URL must come from a policy.
+ * The only policy of the page, named in the CSP (trusted-types vault-sw), can mint exactly one URL and nothing else
+ * (no createHTML, no createScript: every other sink stays closed).
+ */
+function pwScriptUrl() {
+  if (typeof trustedTypes === 'undefined' || typeof trustedTypes.createPolicy !== 'function') return PW_SCRIPT;
+  const policy = trustedTypes.createPolicy(PW_POLICY, {
+    createScriptURL(url) {
+      if (url !== PW_SCRIPT) throw new TypeError('Script URL refused');
+      return url;
+    },
+  });
+  return policy.createScriptURL(PW_SCRIPT);
+}
+
+/**
+ * @param {{onUpdate: () => void, onFailed: () => void}} hooks onUpdate: a new version is installed and waiting.
+ *   onFailed: a worker could not install (for example a half-uploaded release); the current version keeps working.
+ * @returns {{applyUpdate: () => void, check: () => void} | null} null when the browser has no service workers
+ */
+function pwStart(hooks) {
+  const container = 'serviceWorker' in navigator ? navigator.serviceWorker : null;
+  if (!container) return null;
+  let registration = null;
+  let reloading = false;
+  // The worker of the very first install is not an update, however late its state events arrive (some engines deliver
+  // installed / activating / activated in one batch, after the worker already controls the page).
+  let firstInstall = null;
+  const watched = new WeakSet();
+
+  const watch = (worker) => {
+    if (watched.has(worker)) return;
+    watched.add(worker);
+    let installed = false;
+    worker.addEventListener('statechange', () => {
+      if (worker.state === 'installed') {
+        installed = true;
+        if (worker !== firstInstall) hooks.onUpdate();
+      } else if (worker.state === 'redundant' && !installed) {
+        hooks.onFailed();
+      }
+    });
+  };
+
+  const check = () => {
+    if (registration) registration.update().catch(() => {}); // offline or a slow network: try again at the next visit
+  };
+
+  container.addEventListener('controllerchange', () => {
+    if (reloading) location.reload(); // a change that the person did not ask for (another tab) never reloads this page
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') check();
+  });
+
+  let registering;
+  try {
+    registering = container.register(pwScriptUrl(), { scope: '/', updateViaCache: 'none' });
+  } catch (e) {
+    registering = Promise.reject(e); // a policy or API refusal is handled like a failed registration
+  }
+  registering.then((reg) => {
+    registration = reg;
+    if (!reg.active) firstInstall = reg.installing || reg.waiting; // nothing was active before: this one is the first install
+    if (reg.waiting && reg.waiting !== firstInstall && container.controller) hooks.onUpdate();
+    if (reg.installing) watch(reg.installing);
+    reg.addEventListener('updatefound', () => {
+      if (reg.installing) watch(reg.installing);
+    });
+  }, () => {
+    // Registration refused (private mode, blocked storage): the app works as before, just not offline.
+  });
+
+  return {
+    check,
+    /** The caller has locked the vault before calling this. */
+    applyUpdate() {
+      const waiting = registration && registration.waiting;
+      if (!waiting) {
+        location.reload();
+        return;
+      }
+      reloading = true;
+      waiting.postMessage('skipWaiting');
+      setTimeout(() => { location.reload(); }, PW_RELOAD_FALLBACK_MS);
+    },
+  };
 }
 
 // ===== src/ui/gate.js =====
@@ -9058,6 +9208,8 @@ function shShellView(ctx) {
 
 
 
+
+
 const AP_FACTORIES = {
   boot: gtBootView,
   welcome: gtWelcomeView,
@@ -9153,6 +9305,12 @@ function startApp(env) {
     storage: { getItem: (k) => sessionStorage.getItem(k), setItem: (k, v) => sessionStorage.setItem(k, v), removeItem: (k) => sessionStorage.removeItem(k) },
   });
   const banners = cbnView(clipboard);
+  // "New version" flow (P1): the person's click locks the vault first, then the new worker takes over and the page reloads.
+  let pwa = null;
+  const updates = pwView(() => {
+    lockPage('update');
+    if (pwa) pwa.applyUpdate();
+  });
 
   // What belongs to the page and not to the vault session (plan 2, 5b): a chosen file, a prepared share file, an export
   // waiting for its "saved" confirmation. A lock does not erase any of it; none of it is secret.
@@ -9239,7 +9397,7 @@ function startApp(env) {
     uiResetLangHooks();
     view = AP_FACTORIES[key](ctx);
     viewKey = key;
-    env.root.replaceChildren(banners.root, view.root);
+    env.root.replaceChildren(banners.root, updates.root, view.root);
     view.update(st);
     view.focus();
   }
@@ -9288,6 +9446,7 @@ function startApp(env) {
   for (const name of ['pointerdown', 'keydown', 'touchstart', 'wheel']) document.addEventListener(name, touch, { capture: true, passive: true });
 
   attach(env.openSession(), false);
+  pwa = pwStart({ onUpdate: updates.showUpdate, onFailed: updates.showFailed });
 }
 
 // ===== src/main.js =====
