@@ -2,7 +2,7 @@
 <html lang="vi">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-DTobf95f9RNA4zu+s/nmLvcuwfkBVkftzdzpb4OZoDk=' 'wasm-unsafe-eval'; style-src 'sha256-LZOIIOHWpDUnYddHUR7A6qGAwUw32X1uOkz13ejiCDg='; img-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; require-trusted-types-for 'script'; trusted-types vault-sw; worker-src 'self'; manifest-src 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-VXaW6s/3byuIZRmqLUvhJvvIyk7EDMNSi7i1iwSpKls=' 'wasm-unsafe-eval'; style-src 'sha256-LZOIIOHWpDUnYddHUR7A6qGAwUw32X1uOkz13ejiCDg='; img-src 'self'; connect-src https://www.googleapis.com https://oauth2.googleapis.com; base-uri 'none'; form-action 'none'; object-src 'none'; require-trusted-types-for 'script'; trusted-types vault-sw; worker-src 'self'; manifest-src 'self'">
 <meta name="theme-color" media="(prefers-color-scheme: light)" content="#E9F0FB">
 <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0A1424">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -614,6 +614,12 @@ const ARGON2_PARAMS = Object.freeze({ m: 65536, t: 3, p: 1 });
 // Browser chrome colors (--paper in src/styles.css); the theme-color metas follow a manually chosen theme.
 const THEME_COLORS = { light: '#E9F0FB', dark: '#0A1424' };
 
+// Google Drive sync (phase 4). The client ID is public by design (OAuth implicit flow, no client secret exists).
+// Web application client of the user's Google Cloud project (JS origin = the vault origin, redirect = that origin + "/").
+// The Google origins and the scope live in src/google.js, NOT here: the one-time migration page also bundles this file and must stay free of them.
+const GOOGLE_CLIENT_ID = '308417815500-fr2hiqk49uu2b1m10l0a6vfdd92puj5c.apps.googleusercontent.com';
+const SYNC_FILE_NAME = 'vault.sync';
+
 // ===== src/bytes.js =====
 // Byte helpers shared by Container and Crypto. Pure functions, no DOM, no Node-specific imports.
 
@@ -724,11 +730,12 @@ function writeUint64BE(bytes, off, value) {
 //     kdfId 2 = Argon2id, params = m(4, KiB) t(4) p(4), all big-endian; ranges are checked at parse time, before any KDF runs.
 //   PRF (2): credIdLen(1) credId(1..255) prfSalt(32) wrapIv(12) wrappedDEK(48). kdfId 1 = HKDF-SHA256 of the PRF output.
 // The whole header including every slot is the AAD of the body. Readers accept versions 1 and 2 forever.
-// Later parts add container types 5 and 6 without a version bump.
+// Types 5 (SYNC: the Drive copy) and 6 (SYNCBASE: the last synced state, kept on the device) exist in version 2 only, with the PASSWORD slot only.
 
 
 const HEADER_LEN = 76;
-const CONTAINER_TYPE = Object.freeze({ LOCAL: 1, BACKUP: 2, SHARE: 3, DRAFT: 4 });
+const CONTAINER_TYPE = Object.freeze({ LOCAL: 1, BACKUP: 2, SHARE: 3, DRAFT: 4, SYNC: 5, SYNCBASE: 6 });
+const CNT_V1_TYPES = [CONTAINER_TYPE.LOCAL, CONTAINER_TYPE.BACKUP, CONTAINER_TYPE.SHARE, CONTAINER_TYPE.DRAFT]; // version 1 never carries types 5 and 6
 const MIN_ITERATIONS = 600000;
 const MAX_ITERATIONS = 2000000;
 const MAX_FILE_BYTES = 20 * 1024 * 1024;
@@ -808,8 +815,7 @@ function cntSmallUint(v, max) {
  */
 function encodeHeader(fields) {
   const f = fields || {};
-  const types = Object.values(CONTAINER_TYPE);
-  if (!types.includes(f.type)) throw new ContainerError('BAD_TYPE');
+  if (!CNT_V1_TYPES.includes(f.type)) throw new ContainerError('BAD_TYPE');
   if (!cntSmallUint(f.iterations, 0xffffffff) || f.iterations < MIN_ITERATIONS || f.iterations > MAX_ITERATIONS) throw new ContainerError('BAD_ITERATIONS');
   if (!cntIsBytes(f.salt, 16) || !cntIsBytes(f.iv, 12) || !cntIsBytes(f.vaultId, 16)) throw new ContainerError('BAD_FIELD');
   if (!cntSmallUint(f.rev, Number.MAX_SAFE_INTEGER)) throw new ContainerError('BAD_REV');
@@ -847,7 +853,7 @@ function parseContainer(bytes, opts = {}) {
   if (bytes[4] === CNT_VERSION_2) return cntParseV2(bytes, allowed);
   if (bytes[4] !== CNT_VERSION) throw new ContainerError('BAD_VERSION');
   const type = bytes[5];
-  if (!Object.values(CONTAINER_TYPE).includes(type) || !allowed.includes(type)) throw new ContainerError('BAD_TYPE');
+  if (!CNT_V1_TYPES.includes(type) || !allowed.includes(type)) throw new ContainerError('BAD_TYPE');
   if (bytes[6] !== CNT_KDF_PBKDF2_SHA256) throw new ContainerError('BAD_KDF');
   if (bytes[7] !== CNT_CIPHER_AES_256_GCM) throw new ContainerError('BAD_CIPHER');
   const iterations = readUint32BE(bytes, 8);
@@ -1112,6 +1118,7 @@ function sameMaster(a, b) {
 
 
 
+
 const STO_VAULT = 'vault';
 const STO_GUARD = 'guard';
 const STO_DRAFT = 'draft';
@@ -1119,7 +1126,13 @@ const STO_VAULT_KEY = 'current';
 const STO_GUARD_KEY = 'unlock';
 const STO_PRF_KEY = 'prf'; // fingerprint unlock bookkeeping: failures in a row, last master entry (advisory, like the guard)
 const STO_KDF_KEY = 'kdf'; // when a failed Argon2id migration may be tried again (a timestamp only, advisory like the guard)
+const STO_SYNCBASE_KEY = 'syncbase'; // the last synced state (container type 6), in the vault object store so it shares the casPut transaction
 const STO_HWM_KEY = STORAGE_PREFIX + 'hwm';
+const STO_SYNC_ON_KEY = STORAGE_PREFIX + 'sync-enabled';
+const STO_MAXREV_KEY = STORAGE_PREFIX + 'sync-maxrev';
+const STO_RETIRED_KEY = STORAGE_PREFIX + 'sync-retired';
+const STO_RETIRED_EPOCHS = 16; // key epochs remembered per vault: ones this device already replaced
+const STO_MAXREV_VAULTS = 8; // vault ids remembered in the max-seen-remote-revision record
 const STO_DELETE_TIMEOUT_MS = 5000;
 const STO_MAX_BACKOFF_S = 900;
 
@@ -1204,7 +1217,36 @@ function stoGet(store, key, onValue) {
   req.addEventListener('success', () => onValue(req.result));
 }
 
-function stoMake(db) {
+/** Is Drive sync switched on for this device? Not secret (prefixed localStorage); readable before the database is open. */
+function readSyncEnabled() {
+  try {
+    return localStorage.getItem(STO_SYNC_ON_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+const stoMaxRevMap = (key) => {
+  try {
+    const v = JSON.parse(localStorage.getItem(key));
+    if (v && typeof v === 'object' && !Array.isArray(v)) return v;
+  } catch { /* missing or unreadable */ }
+  return {};
+};
+
+/** Optional container bytes for a write: Uint8Array of the expected type -> buffer, null -> delete, undefined -> leave alone. */
+function stoOptional(bytes, type) {
+  if (bytes === undefined || bytes === null) return { buf: undefined, del: bytes === null };
+  stoParse(bytes, type);
+  return { buf: stoToBuffer(bytes), del: false };
+}
+
+function stoMake(db, ns = '') {
+  // `ns` (tests only: several simulated devices in one origin) separates the database name and the localStorage keys.
+  const KEY_HWM = ns ? STO_HWM_KEY + ns : STO_HWM_KEY;
+  const KEY_SYNC_ON = ns ? STO_SYNC_ON_KEY + ns : STO_SYNC_ON_KEY;
+  const KEY_MAXREV = ns ? STO_MAXREV_KEY + ns : STO_MAXREV_KEY;
+  const KEY_RETIRED = ns ? STO_RETIRED_KEY + ns : STO_RETIRED_KEY;
   let closed = false;
   db.addEventListener('versionchange', () => { closed = true; db.close(); });
   db.addEventListener('close', () => { closed = true; });
@@ -1229,7 +1271,10 @@ function stoMake(db) {
         const st = tx.objectStore(STO_VAULT);
         stoGet(st, STO_VAULT_KEY, (v) => {
           if (v !== undefined) abortWith('EXISTS');
-          else st.put(buf, STO_VAULT_KEY);
+          else {
+            st.put(buf, STO_VAULT_KEY);
+            st.delete(STO_SYNCBASE_KEY); // a base from a vault that is gone must never meet a new one
+          }
         });
       });
     }),
@@ -1237,7 +1282,7 @@ function stoMake(db) {
     /**
      * Compare-and-swap on the header rev, inside the transaction. The new container must carry
      * expectedRev + 1 and the same vaultId. `draft`: Uint8Array replaces the draft slot, null deletes it,
-     * undefined leaves it alone, all in the same transaction.
+     * undefined leaves it alone, all in the same transaction. `syncBase` works the same way for the SYNCBASE container.
      */
     casPut: guarded((expectedRev, bytes, opts) => {
       if (!Number.isSafeInteger(expectedRev) || expectedRev < 0) throw new StoreError('BAD_INPUT');
@@ -1252,6 +1297,7 @@ function stoMake(db) {
       } else if (draft !== undefined && draft !== null) {
         throw new StoreError('BAD_INPUT');
       }
+      const sb = stoOptional(opts && opts.syncBase, CONTAINER_TYPE.SYNCBASE);
       return stoRun(db, [STO_VAULT, STO_DRAFT], 'readwrite', (tx, set, abortWith) => {
         const st = tx.objectStore(STO_VAULT);
         stoGet(st, STO_VAULT_KEY, (cur) => {
@@ -1269,6 +1315,69 @@ function stoMake(db) {
           st.put(buf, STO_VAULT_KEY);
           if (draftBuf) tx.objectStore(STO_DRAFT).put(draftBuf, STO_VAULT_KEY);
           else if (draft === null) tx.objectStore(STO_DRAFT).delete(STO_VAULT_KEY);
+          if (sb.buf) st.put(sb.buf, STO_SYNCBASE_KEY);
+          else if (sb.del) st.delete(STO_SYNCBASE_KEY);
+        });
+      });
+    }),
+
+    /**
+     * Joining another vault (P4): replaces the stored vault, its draft and its sync base in ONE transaction. The new container may
+     * carry a different vaultId; the stored one must still be the vault (rev and vaultId, base64) the caller read.
+     * The new rev must be above expectedRev. draft / syncBase: bytes replace, null deletes, undefined leaves alone.
+     */
+    replaceVault: guarded((expectedRev, expectedVaultIdB64, bytes, opts) => {
+      if (!Number.isSafeInteger(expectedRev) || expectedRev < 0 || typeof expectedVaultIdB64 !== 'string' || expectedVaultIdB64.length === 0) throw new StoreError('BAD_INPUT');
+      const next = stoParse(bytes, CONTAINER_TYPE.LOCAL);
+      if (next.rev <= expectedRev) throw new StoreError('BAD_INPUT');
+      const buf = stoToBuffer(bytes);
+      const dr = stoOptional(opts && opts.draft, CONTAINER_TYPE.DRAFT);
+      const sb = stoOptional(opts && opts.syncBase, CONTAINER_TYPE.SYNCBASE);
+      return stoRun(db, [STO_VAULT, STO_DRAFT], 'readwrite', (tx, set, abortWith) => {
+        const st = tx.objectStore(STO_VAULT);
+        stoGet(st, STO_VAULT_KEY, (cur) => {
+          if (cur === undefined) { abortWith('MISSING'); return; }
+          let head;
+          try {
+            head = parseContainer(new Uint8Array(cur), { allowedTypes: [CONTAINER_TYPE.LOCAL] });
+          } catch {
+            abortWith('IO');
+            return;
+          }
+          if (head.rev !== expectedRev || toBase64(head.vaultId) !== expectedVaultIdB64) { abortWith('CONFLICT'); return; }
+          st.put(buf, STO_VAULT_KEY);
+          if (dr.buf) tx.objectStore(STO_DRAFT).put(dr.buf, STO_VAULT_KEY);
+          else if (dr.del) tx.objectStore(STO_DRAFT).delete(STO_VAULT_KEY);
+          if (sb.buf) st.put(sb.buf, STO_SYNCBASE_KEY);
+          else if (sb.del) st.delete(STO_SYNCBASE_KEY);
+        });
+      });
+    }),
+
+    /** The stored SYNCBASE container bytes, or null. */
+    getSyncBase: guarded(() => readBytes(STO_VAULT, STO_SYNCBASE_KEY)),
+
+    /**
+     * Writes (bytes) or deletes (null) the sync base on its own. `expectedMasterId` (key epoch of a version 2 vault): the write
+     * happens only if the stored vault still carries it, otherwise MASTER_CHANGED (a base made with a rotated key is useless).
+     */
+    putSyncBase: guarded((bytes, expectedMasterId) => {
+      const sb = stoOptional(bytes, CONTAINER_TYPE.SYNCBASE);
+      if (bytes === undefined || !(expectedMasterId instanceof Uint8Array)) throw new StoreError('BAD_INPUT');
+      return stoRun(db, [STO_VAULT], 'readwrite', (tx, set, abortWith) => {
+        const st = tx.objectStore(STO_VAULT);
+        stoGet(st, STO_VAULT_KEY, (cur) => {
+          if (cur === undefined) { abortWith('MISSING'); return; }
+          let head;
+          try {
+            head = parseContainer(new Uint8Array(cur), { allowedTypes: [CONTAINER_TYPE.LOCAL] });
+          } catch {
+            abortWith('IO');
+            return;
+          }
+          if (head.masterId.length !== expectedMasterId.length || !head.masterId.every((b, i) => b === expectedMasterId[i])) { abortWith('MASTER_CHANGED'); return; }
+          if (sb.buf) st.put(sb.buf, STO_SYNCBASE_KEY);
+          else st.delete(STO_SYNCBASE_KEY);
         });
       });
     }),
@@ -1401,7 +1510,7 @@ function stoMake(db) {
     /** High-water mark: {vaultId (base64 text), rev}. Not secret; lives in prefixed localStorage. */
     getHwm() {
       try {
-        const v = JSON.parse(localStorage.getItem(STO_HWM_KEY));
+        const v = JSON.parse(localStorage.getItem(KEY_HWM));
         if (v && typeof v === 'object' && typeof v.vaultId === 'string' && v.vaultId.length > 0 && v.vaultId.length <= 64
           && Number.isSafeInteger(v.rev) && v.rev >= 0) return { vaultId: v.vaultId, rev: v.rev };
       } catch { /* missing or unreadable */ }
@@ -1411,7 +1520,68 @@ function stoMake(db) {
       if (!hwm || typeof hwm.vaultId !== 'string' || hwm.vaultId.length === 0 || hwm.vaultId.length > 64
         || !Number.isSafeInteger(hwm.rev) || hwm.rev < 0) throw new StoreError('BAD_INPUT');
       try {
-        localStorage.setItem(STO_HWM_KEY, JSON.stringify({ vaultId: hwm.vaultId, rev: hwm.rev }));
+        localStorage.setItem(KEY_HWM, JSON.stringify({ vaultId: hwm.vaultId, rev: hwm.rev }));
+        return true;
+      } catch {
+        return false;
+      }
+    },
+
+    getSyncEnabled() {
+      try {
+        return localStorage.getItem(KEY_SYNC_ON) === '1';
+      } catch {
+        return false;
+      }
+    },
+    setSyncEnabled(on) {
+      try {
+        if (on) localStorage.setItem(KEY_SYNC_ON, '1');
+        else localStorage.removeItem(KEY_SYNC_ON);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+
+    /** Highest Drive revision seen for a vault (base64 id): the rollback guard. Not secret; 0 when unknown. */
+    getMaxSeenRemoteRev(vaultIdB64) {
+      const v = stoMaxRevMap(KEY_MAXREV)[vaultIdB64];
+      return Number.isSafeInteger(v) && v >= 0 ? v : 0;
+    },
+    /** Raises (never lowers) the highest revision seen for a vault. With `reset`, sets it exactly (used when sync is switched off). */
+    setMaxSeenRemoteRev(vaultIdB64, rev, reset = false) {
+      if (typeof vaultIdB64 !== 'string' || vaultIdB64.length === 0 || vaultIdB64.length > 64 || !Number.isSafeInteger(rev) || rev < 0) throw new StoreError('BAD_INPUT');
+      try {
+        const map = stoMaxRevMap(KEY_MAXREV);
+        const old = Number.isSafeInteger(map[vaultIdB64]) ? map[vaultIdB64] : 0;
+        delete map[vaultIdB64]; // re-insert last: the record keeps the most recently used vaults
+        if (reset ? rev > 0 : true) map[vaultIdB64] = reset ? rev : Math.max(old, rev);
+        const keys = Object.keys(map);
+        for (const k of keys.slice(0, Math.max(0, keys.length - STO_MAXREV_VAULTS))) delete map[k];
+        localStorage.setItem(KEY_MAXREV, JSON.stringify(map));
+        return true;
+      } catch {
+        return false;
+      }
+    },
+
+    /** Key epochs (base64) of a vault that this device has already replaced. A remote file with one of them is an old copy, never a new master. */
+    getRetiredEpochs(vaultIdB64) {
+      const v = stoMaxRevMap(KEY_RETIRED)[vaultIdB64];
+      return Array.isArray(v) ? v.filter((x) => typeof x === 'string').slice(-STO_RETIRED_EPOCHS) : [];
+    },
+    addRetiredEpoch(vaultIdB64, epochB64) {
+      if (typeof vaultIdB64 !== 'string' || vaultIdB64.length === 0 || vaultIdB64.length > 64 || typeof epochB64 !== 'string' || epochB64.length === 0 || epochB64.length > 64) throw new StoreError('BAD_INPUT');
+      try {
+        const map = stoMaxRevMap(KEY_RETIRED);
+        const list = (Array.isArray(map[vaultIdB64]) ? map[vaultIdB64] : []).filter((x) => x !== epochB64);
+        list.push(epochB64);
+        delete map[vaultIdB64];
+        map[vaultIdB64] = list.slice(-STO_RETIRED_EPOCHS);
+        const keys = Object.keys(map);
+        for (const k of keys.slice(0, Math.max(0, keys.length - STO_MAXREV_VAULTS))) delete map[k];
+        localStorage.setItem(KEY_RETIRED, JSON.stringify(map));
         return true;
       } catch {
         return false;
@@ -1457,14 +1627,14 @@ function stoMake(db) {
 }
 
 /** Opens (and on first use creates) the app database. Failure is a StoreError OPEN_FAILED, never "no vault". */
-const openStore = () => new Promise((resolve, reject) => {
+const openStore = (ns = '') => new Promise((resolve, reject) => {
   try {
-    const req = indexedDB.open(DB_NAME, 1);
+    const req = indexedDB.open(ns ? DB_NAME + ns : DB_NAME, 1);
     req.addEventListener('upgradeneeded', () => {
       const db = req.result;
       for (const name of [STO_VAULT, STO_GUARD, STO_DRAFT]) if (!db.objectStoreNames.contains(name)) db.createObjectStore(name);
     });
-    req.addEventListener('success', () => resolve(stoMake(req.result)));
+    req.addEventListener('success', () => resolve(stoMake(req.result, ns)));
     req.addEventListener('error', () => reject(new StoreError('OPEN_FAILED')));
   } catch {
     reject(new StoreError('OPEN_FAILED'));
@@ -2115,6 +2285,7 @@ const MODEL_LIMITS = Object.freeze({
   value: 4096,
   categoryName: 64,
   plaintext: 16 * 1024 * 1024,
+  tombstones: 20000,
 });
 
 // Fixed messages per code: they never contain user data.
@@ -2154,6 +2325,8 @@ class ModelError extends Error {
 }
 
 const MDL_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const MDL_HASH_RE = /^[0-9a-f]{64}$/;
+const MDL_TOMB_KINDS = ['item', 'category'];
 const MDL_KINDS = ['text', 'secret', 'pin', 'card'];
 const MDL_PATCHABLE = ['title', 'username', 'password', 'url', 'domain', 'categoryId', 'favorite', 'notes', 'customFields'];
 const MDL_DEFAULT_GENERATOR = Object.freeze({ length: 20, lower: true, upper: true, digits: true, symbols: true });
@@ -2254,7 +2427,9 @@ function mdlGenerator(src) {
 
 function mdlNormalize(src, strict) {
   if (!mdlIsObj(src)) throw new ModelError('INVALID_MODEL');
-  if (mdlGet(src, 'schema') !== 1) throw new ModelError('BAD_SCHEMA');
+  const schema = mdlGet(src, 'schema');
+  if (schema !== 1 && schema !== 2) throw new ModelError('BAD_SCHEMA');
+  const v2 = schema === 2;
   const catsSrc = mdlGet(src, 'categories') === undefined ? [] : mdlGet(src, 'categories');
   const itemsSrc = mdlGet(src, 'items') === undefined ? [] : mdlGet(src, 'items');
   if (!Array.isArray(catsSrc) || !Array.isArray(itemsSrc)) throw new ModelError('INVALID_MODEL');
@@ -2270,7 +2445,7 @@ function mdlNormalize(src, strict) {
     if (name.length > MODEL_LIMITS.categoryName) throw new ModelError('CATEGORY_NAME_TOO_LONG');
     if (catIds.has(id)) throw new ModelError('DUPLICATE_ID');
     catIds.add(id);
-    return { id, name };
+    return v2 ? { id, name, updatedAt: mdlTime(mdlGet(c, 'updatedAt'), 0) } : { id, name };
   });
 
   const itemIds = new Set();
@@ -2286,8 +2461,8 @@ function mdlNormalize(src, strict) {
   const backupSrc = mdlGet(src, 'backup');
   const backup = mdlIsObj(backupSrc) ? backupSrc : {};
   const createdAt = mdlTime(mdlGet(src, 'createdAt'), 0);
-  return {
-    schema: 1,
+  const out = {
+    schema,
     createdAt,
     updatedAt: mdlTime(mdlGet(src, 'updatedAt'), createdAt),
     settings: { generator: mdlGenerator(mdlGet(settings, 'generator')) },
@@ -2295,6 +2470,37 @@ function mdlNormalize(src, strict) {
     items,
     backup: { lastAt: mdlTime(mdlGet(backup, 'lastAt'), 0), lastRev: mdlTime(mdlGet(backup, 'lastRev'), 0) },
   };
+  if (v2) {
+    out.tombstones = mdlTombstones(mdlGet(src, 'tombstones'));
+    out.sync = mdlSync(mdlGet(src, 'sync'));
+  }
+  return out;
+}
+
+/** Schema 2 deletion records: [{id, kind: 'item'|'category', at}], newest wins per (kind, id). Bad entries are errors, never repaired. */
+function mdlTombstones(src) {
+  if (src === undefined) return [];
+  if (!Array.isArray(src)) throw new ModelError('INVALID_MODEL');
+  if (src.length > MODEL_LIMITS.tombstones) throw new ModelError('INVALID_MODEL');
+  const seen = new Map();
+  for (const t of src) {
+    if (!mdlIsObj(t)) throw new ModelError('INVALID_MODEL');
+    const id = mdlGet(t, 'id');
+    const kind = mdlGet(t, 'kind');
+    const at = mdlGet(t, 'at');
+    if (!mdlValidId(id) || !MDL_TOMB_KINDS.includes(kind) || !Number.isSafeInteger(at) || at < 0) throw new ModelError('INVALID_MODEL');
+    const key = kind + ':' + id;
+    const old = seen.get(key);
+    if (!old || at > old.at) seen.set(key, { id, kind, at });
+  }
+  return [...seen.values()];
+}
+
+/** Schema 2 sync bookkeeping: {remoteRev, baseHash}. Hostile values read as the empty state. */
+function mdlSync(src) {
+  const s = mdlIsObj(src) ? src : {};
+  const h = mdlGet(s, 'baseHash');
+  return { remoteRev: mdlTime(mdlGet(s, 'remoteRev'), 0), baseHash: typeof h === 'string' && MDL_HASH_RE.test(h) ? h : null };
 }
 
 /** Checks a trusted model; throws ModelError with a fixed code, returns true otherwise. */
@@ -2325,16 +2531,18 @@ function parseModel(bytes) {
   return sanitizeModel(parsed);
 }
 
-function createEmptyModel({ now, categories = [] } = {}) {
+function createEmptyModel({ now, categories = [], schema = 1 } = {}) {
   if (!Number.isSafeInteger(now) || now < 0) throw new ModelError('BAD_INPUT');
+  if (schema !== 1 && schema !== 2) throw new ModelError('BAD_SCHEMA');
   const model = {
-    schema: 1,
+    schema,
     createdAt: now,
     updatedAt: now,
     settings: { generator: { ...MDL_DEFAULT_GENERATOR } },
-    categories: categories.map((c) => ({ id: c.id, name: c.name })),
+    categories: categories.map((c) => (schema === 2 ? { id: c.id, name: c.name, updatedAt: now } : { id: c.id, name: c.name })),
     items: [],
     backup: { lastAt: 0, lastRev: 0 },
+    ...(schema === 2 ? { tombstones: [], sync: { remoteRev: 0, baseHash: null } } : {}),
   };
   mdlNormalize(model, true);
   return model;
@@ -2413,11 +2621,23 @@ function restoreItem(model, id, opts) {
   return { ...model, updatedAt: now, items };
 }
 
+const mdlIs2 = (model) => model.schema === 2;
+
+/** Schema 2: the model with deletion records added for the given (kind, ids) at `at`. Schema 1 comes back unchanged. */
+function mdlTomb(model, kind, ids, at) {
+  if (!mdlIs2(model) || ids.length === 0) return model;
+  const map = new Map((model.tombstones || []).map((t) => [t.kind + ':' + t.id, t]));
+  for (const id of ids) map.set(kind + ':' + id, { id, kind, at });
+  let list = [...map.values()];
+  if (list.length > MODEL_LIMITS.tombstones) list = list.sort((a, b) => b.at - a.at).slice(0, MODEL_LIMITS.tombstones);
+  return { ...model, tombstones: list };
+}
+
 /** Removes one trashed item for good. */
 function purgeItem(model, id, opts) {
   const now = mdlNow(opts);
   const idx = mdlTrashIndex(model, id);
-  return { ...model, updatedAt: now, items: model.items.filter((_, i) => i !== idx) };
+  return mdlTomb({ ...model, updatedAt: now, items: model.items.filter((_, i) => i !== idx) }, 'item', [id], now);
 }
 
 /**
@@ -2427,9 +2647,10 @@ function purgeItem(model, id, opts) {
 function emptyTrash(model, opts) {
   const now = mdlNow(opts);
   const only = opts && Array.isArray(opts.ids) ? new Set(opts.ids) : null;
+  const gone = model.items.filter((i) => isTrashed(i) && (only === null || only.has(i.id))).map((i) => i.id);
   const items = model.items.filter((i) => !(isTrashed(i) && (only === null || only.has(i.id))));
   const removed = model.items.length - items.length;
-  return { model: removed === 0 ? model : { ...model, updatedAt: now, items }, removed };
+  return { model: removed === 0 ? model : mdlTomb({ ...model, updatedAt: now, items }, 'item', gone, now), removed };
 }
 
 /**
@@ -2441,9 +2662,10 @@ function purgeExpiredTrash(model, opts) {
   const now = mdlNow(opts);
   const limit = TRASH_DAYS * MDL_DAY_MS;
   if (now < model.updatedAt || now - model.updatedAt > limit) return { model, removed: 0 };
+  const gone = model.items.filter((i) => isTrashed(i) && now - i.deletedAt > limit).map((i) => i.id);
   const items = model.items.filter((i) => !(isTrashed(i) && now - i.deletedAt > limit));
   const removed = model.items.length - items.length;
-  return { model: removed === 0 ? model : { ...model, updatedAt: now, items }, removed };
+  return { model: removed === 0 ? model : mdlTomb({ ...model, updatedAt: now, items }, 'item', gone, now), removed };
 }
 
 function mdlCategoryName(name) {
@@ -2458,6 +2680,7 @@ function addCategory(model, category, opts) {
   if (model.categories.length >= MODEL_LIMITS.categories) throw new ModelError('CATEGORIES_MAX');
   if (model.categories.some((c) => c.id === category.id)) throw new ModelError('DUPLICATE_ID');
   const clean = { id: category.id, name: mdlCategoryName(category.name) };
+  if (mdlIs2(model)) clean.updatedAt = now;
   if (categoryNameTaken(model, clean.name, null)) throw new ModelError('CATEGORY_NAME_TAKEN');
   return { ...model, updatedAt: now, categories: [...model.categories, clean] };
 }
@@ -2478,19 +2701,19 @@ function renameCategory(model, id, name, opts) {
   const clean = mdlCategoryName(name);
   if (!model.categories.some((c) => c.id === id)) throw new ModelError('NOT_FOUND');
   if (categoryNameTaken(model, clean, id)) throw new ModelError('CATEGORY_NAME_TAKEN');
-  return { ...model, updatedAt: now, categories: model.categories.map((c) => (c.id === id ? { id, name: clean } : c)) };
+  return { ...model, updatedAt: now, categories: model.categories.map((c) => (c.id === id ? { ...c, id, name: clean, ...(mdlIs2(model) ? { updatedAt: now } : {}) } : c)) };
 }
 
 /** Deleting a category never deletes items: they fall back to no category. */
 function deleteCategory(model, id, opts) {
   const now = mdlNow(opts);
   if (!model.categories.some((c) => c.id === id)) throw new ModelError('NOT_FOUND');
-  return {
+  return mdlTomb({
     ...model,
     updatedAt: now,
     categories: model.categories.filter((c) => c.id !== id),
     items: model.items.map((i) => (i.categoryId === id ? { ...i, categoryId: null, updatedAt: now } : i)),
-  };
+  }, 'category', [id], now);
 }
 
 /**
@@ -2517,12 +2740,12 @@ function mergeCategory(model, fromId, toId, opts) {
   const now = mdlNow(opts);
   if (fromId === toId) throw new ModelError('INVALID_CATEGORY');
   if (!model.categories.some((c) => c.id === fromId) || !model.categories.some((c) => c.id === toId)) throw new ModelError('NOT_FOUND');
-  return {
+  return mdlTomb({
     ...model,
     updatedAt: now,
-    categories: model.categories.filter((c) => c.id !== fromId),
+    categories: model.categories.filter((c) => c.id !== fromId).map((c) => (c.id === toId && mdlIs2(model) ? { ...c, updatedAt: now } : c)),
     items: model.items.map((i) => (i.categoryId === fromId ? { ...i, categoryId: toId, updatedAt: now } : i)),
-  };
+  }, 'category', [fromId], now);
 }
 
 /** Lower-case, strip combining marks (Vietnamese accents) and fold the D-stroke. Han text is untouched. */
@@ -2585,7 +2808,7 @@ function mergeIntoModel(model, incoming, opts) {
       } else {
         if (categories.length >= MODEL_LIMITS.categories) throw new ModelError('CATEGORIES_MAX');
         target = isShare || categories.some((c) => c.id === cid) ? fresh() : cid;
-        categories.push({ id: target, name: src.name });
+        categories.push(model.schema === 2 ? { id: target, name: src.name, updatedAt: now } : { id: target, name: src.name });
       }
     }
     catMap.set(cid, target);
@@ -2627,10 +2850,192 @@ function mergeIntoModel(model, incoming, opts) {
   return { model: merged, stats };
 }
 
+// ===== src/sync.js =====
+// Pure three-way merge for Drive sync (schema 2). No DOM, no I/O, no clock: time and ids are passed in. (hashModel uses WebCrypto SHA-256 only.)
+const TOMBSTONE_DAYS = 90;
+const DEFAULT_CONFLICT_SUFFIX = ' (conflict copy)';
+const DAY_MS = 86400000;
+const TOMBSTONE_SKEW_MS = 10 * 60 * 1000;
+
+const clone = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
+function stable(v) {
+  if (v === undefined) return 'undefined';
+  if (v === null || typeof v !== 'object') return JSON.stringify(v);
+  if (Array.isArray(v)) return '[' + v.map(stable).join(',') + ']';
+  return '{' + Object.keys(v).sort().map((k) => JSON.stringify(k) + ':' + stable(v[k])).join(',') + '}';
+}
+const same = (a, b) => stable(a) === stable(b);
+// Content equality for items/categories: updatedAt is a pure timestamp and does not make two entries different.
+const sameContent = (a, b) => { if (!a || !b) return a === b; const { updatedAt: _a, ...x } = a; const { updatedAt: _b, ...y } = b; return same(x, y); };
+const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+const stamp = (o) => (o && Number.isFinite(o.updatedAt) ? o.updatedAt : 0);
+
+/** Schema 1 -> 2. Does not mutate the input; an already schema 2 model is returned as a copy. */
+function migrateToSchema2(model1, now) {
+  if (!Number.isSafeInteger(now) || now < 0) throw new TypeError('now must be a non-negative integer');
+  const m = clone(model1);
+  if (m.schema === 2) return m;
+  m.schema = 2;
+  m.categories = (m.categories || []).map((c) => ({ ...c, updatedAt: Number.isFinite(c.updatedAt) ? c.updatedAt : (Number.isFinite(m.updatedAt) ? m.updatedAt : 0) }));
+  m.tombstones = [];
+  m.sync = { remoteRev: 0, baseHash: null };
+  return m;
+}
+
+function tombstoneMap(models, now) {
+  const map = new Map();
+  const limit = now - TOMBSTONE_DAYS * DAY_MS;
+  for (const m of models) {
+    for (const t of (m && m.tombstones) || []) {
+      if (!t || !Number.isFinite(t.at) || t.at < limit) continue; // pruned
+      const key = t.kind + ':' + t.id;
+      const at = Math.min(t.at, now + TOMBSTONE_SKEW_MS); // a device with a clock far in the future cannot delete newer edits
+      const old = map.get(key);
+      if (!old || at > old.at) map.set(key, { id: t.id, kind: t.kind, at });
+    }
+  }
+  return map;
+}
+
+/** Merge one collection (items or categories) by id. */
+function mergeCollection(kind, base, local, remote, tombs, ctx) {
+  const idx = (list) => new Map((list || []).map((e) => [e.id, e]));
+  const B = idx(base); const L = idx(local); const R = idx(remote);
+  const ids = [...new Set([...B.keys(), ...L.keys(), ...R.keys()])].sort();
+  const out = [];
+  const copies = [];
+  const alive = (e, id) => {
+    if (!e) return undefined;
+    const t = tombs.get(kind + ':' + id);
+    return t && stamp(e) <= t.at ? undefined : e; // tombstone beats an edit that is not newer
+  };
+  for (const id of ids) {
+    const b = B.get(id);
+    const l = alive(L.get(id), id);
+    const r = alive(R.get(id), id);
+    if (!l && !r) continue;
+    if (l && r) {
+      if (sameContent(l, r)) { out.push(stamp(r) > stamp(l) ? r : l); continue; }
+      if (b && sameContent(l, b)) { out.push(r); continue; }
+      if (b && sameContent(r, b)) { out.push(l); continue; }
+      // both changed, different: newer wins, ties broken by content so the result is symmetric
+      const lWins = stamp(l) !== stamp(r) ? stamp(l) > stamp(r) : stable(l) > stable(r);
+      const [win, lose] = lWins ? [l, r] : [r, l];
+      out.push(win);
+      ctx.conflicts.push({ id, kind });
+      // Without a base the same conflict can be met twice (once per device): when a copy of the loser is already there, do not make another.
+      const field = kind === 'item' ? 'title' : 'name';
+      const asCopy = { ...lose, [field]: lose[field] + ctx.suffix };
+      const has = (map) => [...map.values()].some((e) => e.id !== id && sameContent({ ...e, id: '' }, { ...asCopy, id: '' }));
+      if (has(L) || has(R)) continue;
+      copies.push({ ...clone(lose), id: ctx.idGen(), [kind === 'item' ? 'title' : 'name']: (kind === 'item' ? lose.title : lose.name) + ctx.suffix, updatedAt: ctx.now });
+      continue;
+    }
+    const only = l || r;
+    // one side absent: a removal without a tombstone is honoured only if the other side did not change since base
+    if (b && sameContent(only, b) && !tombs.has(kind + ':' + id) && (L.has(id) !== R.has(id))) continue;
+    out.push(only);
+  }
+  return out.concat(copies).sort((x, y) => cmp(x.id, y.id));
+}
+
+/**
+ * Three-way merge. base may be null (first sync). Inputs are schema 2 (schema 1 is migrated with `now`).
+ * opts: { idGen: () => string, conflictSuffix?: string }
+ * Returns { merged, conflicts: [{id, kind}], changed (merged differs from local), remoteChanged (merged differs from remote) }.
+ */
+function mergeThreeWay(base, local, remote, now, opts = {}) {
+  if (!Number.isSafeInteger(now) || now < 0) throw new TypeError('now must be a non-negative integer');
+  const fix = (m) => (m ? migrateToSchema2(m, now) : null);
+  const b = fix(base); const l = fix(local); const r = fix(remote);
+  const ctx = {
+    now, conflicts: [], suffix: opts.conflictSuffix === undefined ? DEFAULT_CONFLICT_SUFFIX : opts.conflictSuffix,
+    idGen: opts.idGen || (() => { throw new Error('opts.idGen is required to keep a conflict copy'); }),
+  };
+  const tombs = tombstoneMap([b, l, r], now);
+
+  const items = mergeCollection('item', b && b.items, l.items, r.items, tombs, ctx);
+  const categories = mergeCollection('category', b && b.categories, l.categories, r.categories, tombs, ctx);
+
+  // Resurrected ids lose their tombstone; the rest are kept (already pruned by age).
+  const present = new Set([...items.map((i) => 'item:' + i.id), ...categories.map((c) => 'category:' + c.id)]);
+  const tombstones = [...tombs.values()].filter((t) => !present.has(t.kind + ':' + t.id))
+    .sort((x, y) => cmp(x.kind, y.kind) || cmp(x.id, y.id));
+
+  // Items pointing at a missing category become uncategorised (updatedAt untouched: derived the same on every device).
+  const catIds = new Set(categories.map((c) => c.id));
+  for (const it of items) if (it.categoryId != null && !catIds.has(it.categoryId)) it.categoryId = null;
+
+  // Whole-object fields: one-sided change wins, otherwise the model with the newer updatedAt (ties: content order).
+  const pick = (key) => {
+    const bv = b ? b[key] : undefined;
+    if (same(l[key], r[key])) return l[key];
+    if (b && same(l[key], bv)) return r[key];
+    if (b && same(r[key], bv)) return l[key];
+    const lWins = stamp(l) !== stamp(r) ? stamp(l) > stamp(r) : stable(l[key]) > stable(r[key]);
+    return lWins ? l[key] : r[key];
+  };
+  const merged = {
+    ...clone(l),
+    schema: 2,
+    createdAt: Math.min(l.createdAt, r.createdAt),
+    settings: clone(pick('settings')),
+    categories: clone(categories),
+    items: clone(items),
+    tombstones,
+    backup: clone(l.backup), // device-local bookkeeping: keep ours
+    sync: clone(l.sync),
+  };
+  merged.updatedAt = Math.max(stamp(l), stamp(r), ctx.conflicts.length ? now : 0);
+  return { merged, conflicts: ctx.conflicts, changed: !same(merged, l), remoteChanged: !same(merged, r) };
+}
+
+/* ------------------------------------------------------------------ hashing and base selection (P4) */
+
+/**
+ * Stable text of a model for hashing: without `sync` and `backup` (device bookkeeping), lists in id order, keys sorted.
+ * Two models with the same content give the same text whatever the order of their lists.
+ */
+function canonicalForHash(model) {
+  const byId = (a, b) => cmp(a.id, b.id);
+  const m = clone(model);
+  delete m.sync;
+  delete m.backup;
+  if (Array.isArray(m.items)) m.items.sort(byId);
+  if (Array.isArray(m.categories)) m.categories.sort(byId);
+  if (Array.isArray(m.tombstones)) m.tombstones.sort((a, b) => cmp(a.kind, b.kind) || cmp(a.id, b.id));
+  return stable(m);
+}
+
+/** SHA-256 (lower-case hex) of canonicalForHash(model). */
+const hashModel = async (model) => {
+  const bytes = new TextEncoder().encode(canonicalForHash(model));
+  const digest = new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', bytes));
+  let out = '';
+  for (const b of digest) out += b.toString(16).padStart(2, '0');
+  return out;
+};
+
+/**
+ * KEY SAFETY RULE. The stored base may be used for a three-way merge only when it is a proven ancestor of the remote model:
+ * the remote was merged by a device whose base had the same content as ours (remote.sync.baseHash == hash(base)), or the remote
+ * IS the base (nothing changed on the remote). Anything else gives null: a null base never infers a deletion (changes on both
+ * sides become conflict copies). Returns the base model or null.
+ */
+const chooseBase = async ({ remote, base }) => {
+  if (!base || !remote) return null;
+  const hb = await hashModel(base);
+  const claimed = remote.sync && typeof remote.sync.baseHash === 'string' ? remote.sync.baseHash : null;
+  if (claimed !== null && claimed === hb) return base;
+  if ((await hashModel(remote)) === hb) return base;
+  return null;
+};
+
 // ===== src/session.js =====
 // Session: the vault lifecycle (plan sections 2, 5b, 5g, 6). Everything it needs is passed in
 // (store, clock, id source, broadcast sink), so tests inject fakes and there is no global hook.
 // States: DangKhoiDong (before boot), KhongCoKho, DangTao, DaKhoa, DangMo, DaMo, LoiLuuTru.
+
 
 
 
@@ -2720,6 +3125,8 @@ async function sesOpenMaster(parsed, secret) {
     throw e;
   }
 }
+
+const casOpts = (draft, syncBase) => (draft === undefined && syncBase === undefined ? undefined : { draft, syncBase });
 
 /**
  * @param {{store: object|(() => Promise<object>), now: () => number, randomId: () => string, broadcast?: (msg: object) => void}} deps
@@ -2947,7 +3354,7 @@ function createSession(deps) {
       const hwm = store.getHwm();
       const rev = Math.max(parsed.rev, hwm ? hwm.rev : 0) + 1;
       // The restored state is exactly the file, so the file counts as the latest backup.
-      model = { ...model, backup: { lastAt: now(), lastRev: rev } };
+      model = { ...model, backup: { lastAt: now(), lastRev: rev }, ...(model.schema === 2 ? { sync: { remoteRev: 0, baseHash: null } } : {}) };
       const plaintext = serializeModel(model);
       // A version 1 file stays version 1 (key and salt kept); a version 2 file keeps its DEK, key epoch and PASSWORD slot (never a PRF slot).
       const bytes = parsed.version === 2
@@ -3077,10 +3484,11 @@ function createSession(deps) {
    * Any failure (Argon2id out of memory or not available, a conflict with another tab, a failed trial) leaves the vault as it is
    * (PBKDF2) and returns null: a vault this device could not open again is never written. Returns the parsed new container or null.
    */
-  async function migratePasswordKdf(parsed, opened, masterString) {
+  async function migratePasswordKdf(parsed, opened, masterString, force = false) {
     if (parsed.version !== 2 || parsed.slots[0].kdfId !== KDF_ID.PBKDF2 || !opened.rawDek) return null;
     // Quiet backoff: a migration that failed is not retried (and its cost not paid on every unlock) for 7 days.
-    try {
+    // `force` (enabling sync, where the person asked for it just now) skips the wait.
+    if (!force) try {
       const at = typeof store.getKdfRetryAt === 'function' ? await store.getKdfRetryAt() : 0;
       if (at > now() && at - now() <= SES_KDF_RETRY_MS) return null; // a mark further away than the window cannot be ours
     } catch { /* advisory */ }
@@ -3300,7 +3708,8 @@ function createSession(deps) {
       let newKdf;
       let kdfFellBack = false;
       if (parsed.version === 2) {
-        ({ kek: newKek, kdf: newKdf, fellBack: kdfFellBack } = await deriveNewKek(newSecret, newSalt));
+        // With sync on, the new PASSWORD slot may reach Drive: no PBKDF2 fallback (KDF_OOM / KDF_UNAVAILABLE, vault unchanged).
+        ({ kek: newKek, kdf: newKdf, fellBack: kdfFellBack } = await deriveNewKek(newSecret, newSalt, { fallback: !store.getSyncEnabled() }));
       } else {
         newKek = await deriveVaultKey(newSecret, newSalt, KDF_ITERATIONS);
       }
@@ -3326,6 +3735,8 @@ function createSession(deps) {
         seal = (type, pt, createdAt) => encryptContainer(newKek, { type, iterations: KDF_ITERATIONS, salt: newSalt, vaultId: parsed.vaultId, rev: newRev, createdAt, plaintext: pt });
       }
       newBytes = await seal(CONTAINER_TYPE.LOCAL, plaintext, parsed.createdAt);
+      // The sync base is re-encrypted with the new key in the same transaction; one that cannot be read is deleted (no base is always safe).
+      const syncBaseOpt = parsed.version === 2 ? await reSealSyncBase(oldKey, parsed, (pt) => seal(CONTAINER_TYPE.SYNCBASE, pt, parsed.createdAt)) : undefined;
       // Trial decryption with the new secret before anything is written: for version 2 the PASSWORD slot must give the DEK and the DEK the body.
       const check = parseContainer(newBytes, { allowedTypes: [CONTAINER_TYPE.LOCAL] });
       let trialOk = false;
@@ -3355,7 +3766,7 @@ function createSession(deps) {
           draftOpt = null;
         }
       }
-      await store.casPut(parsed.rev, newBytes, draftOpt === undefined ? undefined : { draft: draftOpt });
+      await store.casPut(parsed.rev, newBytes, casOpts(draftOpt, syncBaseOpt));
       // Only after oncomplete does the in-memory key change.
       if (!h.dead) {
         h.key = nextKey;
@@ -3372,6 +3783,7 @@ function createSession(deps) {
         }
       }
       updateHwm(parsed.vaultId, newRev);
+      if (parsed.version === 2) retire(parsed.vaultId, parsed.keyEpoch);
       markMaster();
       masterChangeNote = { droppedPrf };
       if (kdfFellBack) kdfNotice = true;
@@ -3865,7 +4277,7 @@ function createSession(deps) {
         guard = { failCount: 0, nextAllowedAt: 0, lastFailAt: 0 };
         markMaster();
         const newSalt = randomBytes(16);
-        const { kek: newKek, kdf: newKdf, fellBack: kdfFellBack } = await deriveNewKek(secret2, newSalt);
+        const { kek: newKek, kdf: newKdf, fellBack: kdfFellBack } = await deriveNewKek(secret2, newSalt, { fallback: !store.getSyncEnabled() });
         newRaw = newDekBytes();
         const pwSlot = await buildPasswordSlot({ kek: newKek, salt: newSalt, kdf: newKdf, rawDek: newRaw, vaultId: cur.vaultId });
         const nextKey = await importDek(newRaw);
@@ -3892,7 +4304,8 @@ function createSession(deps) {
           }
         }
         const latest = parseModel(opened.plain);
-        await store.casPut(cur.rev, newBytes, draftOpt === undefined ? undefined : { draft: draftOpt });
+        const syncBaseOpt = await reSealSyncBase(opened.key, cur, (pt) => seal(CONTAINER_TYPE.SYNCBASE, pt, cur.createdAt));
+        await store.casPut(cur.rev, newBytes, casOpts(draftOpt, syncBaseOpt));
         if (!h.dead) {
           h.key = nextKey;
           h.rev = newRev;
@@ -3903,6 +4316,7 @@ function createSession(deps) {
           h.masterId = nextEpoch;
         }
         updateHwm(cur.vaultId, newRev);
+        retire(cur.vaultId, cur.keyEpoch);
         send({ type: 'master-changed', rev: newRev, tab: tabId });
         if (head === h) emit({ type: 'model', state });
         return { ok: true, rev: newRev, removed: prfCredentials(cur).map((c) => c.credId), kdfFellBack };
@@ -3913,6 +4327,639 @@ function createSession(deps) {
         if (secret2) wipeBytes(secret2);
         if (opened && opened.plain) wipeBytes(opened.plain);
         if (newRaw) wipeBytes(newRaw);
+      }
+    });
+  }
+
+  /* ------------------------------------------------------------ Drive sync (P4): data layer. No network here. */
+
+  const sesVaultB64 = (h) => toBase64(h.vaultId);
+
+  /** Is a remote file an OLD copy for this device? Its revision is not above the highest seen for that vault, or its key epoch is one we replaced. */
+  function isStaleRemote(parsedR) {
+    const v = toBase64(parsedR.vaultId);
+    const seen = store.getMaxSeenRemoteRev(v);
+    return (seen > 0 && parsedR.rev <= seen) || store.getRetiredEpochs(v).includes(toBase64(parsedR.keyEpoch));
+  }
+  const retire = (vaultId, epoch) => { try { store.addRetiredEpoch(toBase64(vaultId), toBase64(epoch)); } catch { /* advisory */ } };
+
+  /** Reads the stored vault for a head and decrypts it with the head's key. Returns {cur, model} or {fail: result}. */
+  async function readStoredFor(h) {
+    let raw;
+    try {
+      raw = await store.readVault();
+    } catch (e) {
+      return { fail: { ok: false, code: sesCode(e, 'IO') } };
+    }
+    if (raw === null) return { fail: { ok: false, code: 'MISSING' } };
+    let cur;
+    try {
+      cur = parseContainer(raw, { allowedTypes: [CONTAINER_TYPE.LOCAL] });
+    } catch {
+      return { fail: { ok: false, code: 'CORRUPT' } };
+    }
+    if (!sesSameMaster(h, cur)) {
+      if (head === h && !h.dead) lock('master-changed');
+      return { fail: { ok: false, code: 'MASTER_CHANGED' } };
+    }
+    let plain;
+    try {
+      plain = await decryptContainer(h.key, cur);
+    } catch {
+      return { fail: { ok: false, code: 'MASTER_CHANGED' } };
+    }
+    try {
+      return { cur, model: parseModel(plain) };
+    } catch {
+      return { fail: { ok: false, code: 'BAD_DATA' } };
+    } finally {
+      wipeBytes(plain);
+    }
+  }
+
+  /** The stored SYNCBASE as a model, or null when it is missing, belongs to another vault or key epoch, or cannot be read. Never throws. */
+  async function readBaseModel(key, vaultId, keyEpoch) {
+    try {
+      const raw = await store.getSyncBase();
+      if (raw === null) return null;
+      const p = parseContainer(raw, { allowedTypes: [CONTAINER_TYPE.SYNCBASE] });
+      if (!equalBytes(p.vaultId, vaultId) || !equalBytes(p.keyEpoch, keyEpoch)) return null;
+      const plain = await decryptContainer(key, p);
+      try {
+        return parseModel(plain);
+      } finally {
+        wipeBytes(plain);
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * The stored SYNCBASE re-encrypted by `sealFn` (which uses the NEW key) for a key rotation, to go into the same transaction as the
+   * new vault. undefined = there is no base (leave alone); null = it cannot be read or is another vault's (delete it).
+   */
+  async function reSealSyncBase(oldKey, parsed, sealFn) {
+    let raw;
+    try {
+      raw = await store.getSyncBase();
+    } catch {
+      return undefined;
+    }
+    if (raw === null) return undefined;
+    let plain = null;
+    try {
+      const p = parseContainer(raw, { allowedTypes: [CONTAINER_TYPE.SYNCBASE] });
+      if (!equalBytes(p.vaultId, parsed.vaultId)) return null;
+      plain = await decryptContainer(oldKey, p);
+      return await sealFn(plain);
+    } catch {
+      return null;
+    } finally {
+      if (plain) wipeBytes(plain);
+    }
+  }
+
+  /** What the sync engine needs to know about the open vault. Synchronous. */
+  function syncSnapshot() {
+    if (state !== 'DaMo' || !head) return sesNotOpen();
+    const h = head;
+    const vaultId = sesVaultB64(h);
+    return {
+      ok: true,
+      model: h.model,
+      rev: h.rev,
+      vaultId,
+      keyEpoch: h.version === 2 ? toBase64(h.keyEpoch) : null,
+      version: h.version,
+      pwKdfId: h.version === 2 ? h.slots[0][1] : KDF_ID.PBKDF2,
+      maxSeen: store.getMaxSeenRemoteRev(vaultId),
+      syncEnabled: store.getSyncEnabled(),
+    };
+  }
+
+  /**
+   * Opens a downloaded SYNC container with the key this device holds. No KDF runs. Codes: CORRUPT, NOT_ENABLED (version 1 vault),
+   * OTHER_VAULT (join needed), NEEDS_MASTER (same vault, other key epoch). Failures that are not CORRUPT carry `info`
+   * {vaultId, keyEpoch, rev, createdAt, kdfId} read from the header only. Success: {ok, model, rev, info}.
+   */
+  async function openRemote(bytes) {
+    if (state !== 'DaMo' || !head) return sesNotOpen();
+    const h = head;
+    let parsed;
+    try {
+      parsed = parseContainer(bytes, { allowedTypes: [CONTAINER_TYPE.SYNC] });
+    } catch {
+      return { ok: false, code: 'CORRUPT' };
+    }
+    const info = { vaultId: toBase64(parsed.vaultId), keyEpoch: toBase64(parsed.keyEpoch), rev: parsed.rev, createdAt: parsed.createdAt, kdfId: parsed.slots[0].kdfId };
+    if (h.version !== 2) return { ok: false, code: 'NOT_ENABLED', info };
+    if (!equalBytes(parsed.vaultId, h.vaultId)) return { ok: false, code: isStaleRemote(parsed) ? 'ROLLBACK' : 'OTHER_VAULT', info };
+    if (!equalBytes(parsed.keyEpoch, h.keyEpoch)) return { ok: false, code: isStaleRemote(parsed) ? 'ROLLBACK' : 'NEEDS_MASTER', info };
+    let plain;
+    try {
+      plain = await decryptContainer(h.key, parsed);
+    } catch {
+      return { ok: false, code: 'CORRUPT' };
+    }
+    try {
+      const model = parseModel(plain);
+      if (head !== h || h.dead) return sesNotOpen();
+      return { ok: true, model, rev: parsed.rev, info };
+    } catch {
+      return { ok: false, code: 'CORRUPT' };
+    } finally {
+      wipeBytes(plain);
+    }
+  }
+
+  /** The SYNC container for a (schema 2) model at `rev`: this vault's key epoch, the PASSWORD slot only. */
+  async function sealRemote(model, rev) {
+    if (state !== 'DaMo' || !head) return sesNotOpen();
+    const h = head;
+    if (h.version !== 2) return { ok: false, code: 'NOT_ENABLED' };
+    if (!model || model.schema !== 2 || !Number.isSafeInteger(rev) || rev < 1) return { ok: false, code: 'BAD_INPUT' };
+    if (h.slots[0][1] !== KDF_ID.ARGON2ID) return { ok: false, code: 'KDF_WEAK' }; // a PBKDF2 slot never goes to Drive
+    let plaintext = null;
+    try {
+      plaintext = serializeModel(model);
+      const bytes = await sesSeal(h, { type: CONTAINER_TYPE.SYNC, rev, createdAt: h.createdAt, plaintext });
+      if (h.dead) return sesNotOpen();
+      return { ok: true, bytes };
+    } catch (e) {
+      return { ok: false, code: sesCode(e, 'FAILED') };
+    } finally {
+      if (plaintext) wipeBytes(plaintext);
+    }
+  }
+
+  /** The device's last synced state as a model (null when there is none, or it cannot be proven to belong to this key). */
+  async function getSyncBase() {
+    if (state !== 'DaMo' || !head) return sesNotOpen();
+    const h = head;
+    if (h.version !== 2) return { ok: true, model: null };
+    const model = await readBaseModel(h.key, h.vaultId, h.keyEpoch);
+    return head === h && !h.dead ? { ok: true, model } : sesNotOpen();
+  }
+
+  /**
+   * Stores the result of a sync round. `merged` (model or null): becomes the local vault (rev expectRev + 1, CAS on expectRev; a local
+   * change in between is CONFLICT and nothing is written). `base` (model, null = delete, undefined = leave): the new SYNCBASE, written in
+   * the SAME transaction as `merged` when both are given. `remoteRev`: raises the highest remote revision seen (the rollback guard).
+   */
+  function applySyncResult(args) {
+    if (state !== 'DaMo' || !head) return Promise.resolve(sesNotOpen());
+    const a = args || {};
+    const h = head;
+    touch();
+    return enqueue(h, async () => {
+      if (head !== h || h.dead || !h.key) return sesNotOpen();
+      if (h.version !== 2) return { ok: false, code: 'NOT_ENABLED' };
+      let plaintext = null;
+      let basePlain = null;
+      try {
+        let baseBytes; // undefined = leave alone
+        if (a.base === null) {
+          baseBytes = null;
+        } else if (a.base !== undefined) {
+          basePlain = serializeModel(a.base);
+          baseBytes = await sesSeal(h, { type: CONTAINER_TYPE.SYNCBASE, rev: h.rev, createdAt: h.createdAt, plaintext: basePlain });
+        }
+        if (a.merged) {
+          if (a.merged.schema !== 2 || !Number.isSafeInteger(a.expectRev) || a.expectRev !== h.rev) return { ok: false, code: 'CONFLICT' };
+          plaintext = serializeModel(a.merged);
+          const rev = h.rev + 1;
+          const bytes = await sesSeal(h, { type: CONTAINER_TYPE.LOCAL, rev, createdAt: h.createdAt, plaintext });
+          // The highest revision seen is raised BEFORE the write (monotonic): a crash between the two can only make the guard stricter.
+          if (Number.isSafeInteger(a.remoteRev) && a.remoteRev >= 0) store.setMaxSeenRemoteRev(sesVaultB64(h), a.remoteRev);
+          try {
+            await store.casPut(h.rev, bytes, baseBytes === undefined ? undefined : { syncBase: baseBytes });
+          } catch (e) {
+            return { ok: false, code: sesCode(e, 'FAILED') };
+          }
+          h.rev = rev;
+          if (!h.dead) h.model = a.merged;
+          updateHwm(h.vaultId, rev);
+          send({ type: 'commit', rev, tab: tabId });
+          if (head === h) emit({ type: 'model', state, source: 'sync' });
+        } else if (baseBytes !== undefined) {
+          try {
+            await store.putSyncBase(baseBytes, h.keyEpoch);
+          } catch (e) {
+            return { ok: false, code: sesCode(e, 'FAILED') };
+          }
+        }
+        if (Number.isSafeInteger(a.remoteRev) && a.remoteRev >= 0) store.setMaxSeenRemoteRev(sesVaultB64(h), a.remoteRev);
+        return { ok: true, rev: h.rev };
+      } catch (e) {
+        return { ok: false, code: sesCode(e, 'FAILED') };
+      } finally {
+        if (plaintext) wipeBytes(plaintext);
+        if (basePlain) wipeBytes(basePlain);
+      }
+    });
+  }
+
+  /**
+   * Prepares the vault for sync: container version 2 with an Argon2id PASSWORD slot, model schema 2. `opts.migrate` must be true when
+   * any of that has to change (the person confirmed it). The master is typed again (counted by the guard). A version 1 vault becomes
+   * version 2 in ONE commit (new data key, new Argon2id slot, schema 2, draft re-encrypted, trial unwrap first). A version 2 vault with a
+   * PBKDF2 slot is re-wrapped with Argon2id first. If Argon2id cannot run here the answer is KDF_WEAK and nothing is written: the PASSWORD
+   * slot goes to Drive, where anyone with the Google account could guess a weakly derived master offline.
+   */
+  function enableSync(masterString, opts) {
+    if (state !== 'DaMo' || !head) return Promise.resolve(sesNotOpen());
+    const h = head;
+    touch();
+    return enqueue(h, async () => {
+      if (h.dead || !h.key) return sesNotOpen();
+      let secret = null;
+      let secret2 = null;
+      let opened = null;
+      let newRaw = null;
+      try {
+        const first = await readStoredFor(h);
+        if (first.fail) return first.fail;
+        let cur = first.cur;
+        const convert = cur.version !== 2;
+        const rewrap = !convert && cur.slots[0].kdfId !== KDF_ID.ARGON2ID;
+        const bump = first.model.schema !== 2;
+        if (!convert && !rewrap && !bump) return { ok: true, unchanged: true };
+        if (!(opts && opts.migrate === true)) return { ok: false, code: 'MIGRATE_REQUIRED', convert, rewrap, bump };
+        const att = await store.beginAttempt(now());
+        guard = att.guard;
+        if (!att.counted) return { ok: false, code: 'WAIT', waitMs: getUnlockWait() };
+        const wrong = () => ({ ok: false, code: 'WRONG_PASSWORD', failCount: guard.failCount, waitMs: getUnlockWait() });
+        try {
+          secret = normalizeSecret(masterString);
+          secret2 = normalizeSecret(masterString);
+        } catch {
+          return wrong();
+        }
+        try {
+          opened = await sesOpenMaster(cur, secret);
+        } catch (e) {
+          const kc = sesKdfCode(e);
+          return kc ? { ok: false, code: kc } : wrong();
+        }
+        await store.resetGuard();
+        guard = { failCount: 0, nextAllowedAt: 0, lastFailAt: 0 };
+        markMaster();
+        if (convert) {
+          const newSalt = randomBytes(16);
+          let derived;
+          try {
+            derived = await deriveNewKek(secret2, newSalt, { fallback: false });
+          } catch (e) {
+            return { ok: false, code: sesKdfCode(e) ? 'KDF_WEAK' : 'FAILED' };
+          }
+          newRaw = newDekBytes();
+          const pwSlot = await buildPasswordSlot({ kek: derived.kek, salt: newSalt, kdf: derived.kdf, rawDek: newRaw, vaultId: cur.vaultId });
+          const dekKey = await importDek(newRaw);
+          const epoch = randomBytes(16);
+          const model2 = migrateToSchema2(first.model, now());
+          const plaintext = serializeModel(model2);
+          const newRev = cur.rev + 1;
+          const seal = (type, pt, createdAt) => encryptContainerV2(dekKey, { type, vaultId: cur.vaultId, keyEpoch: epoch, rev: newRev, createdAt, slots: [pwSlot], plaintext: pt });
+          const newBytes = await seal(CONTAINER_TYPE.LOCAL, plaintext, cur.createdAt);
+          const check = parseContainer(newBytes, { allowedTypes: [CONTAINER_TYPE.LOCAL] });
+          const got = await unwrapWithKek(check, derived.kek);
+          const body = await decryptContainer(dekKey, check);
+          const good = check.slots[0].kdfId === KDF_ID.ARGON2ID && equalBytes(got, newRaw) && equalBytes(body, plaintext);
+          wipeBytes(got);
+          wipeBytes(body);
+          wipeBytes(plaintext);
+          if (!good) return { ok: false, code: 'VERIFY_FAILED' };
+          let draftOpt;
+          const draftBytes = await store.getDraft();
+          if (draftBytes !== null) {
+            try {
+              const dplain = await decryptContainer(opened.key, parseContainer(draftBytes, { allowedTypes: [CONTAINER_TYPE.DRAFT] }));
+              draftOpt = await seal(CONTAINER_TYPE.DRAFT, dplain, now());
+              wipeBytes(dplain);
+            } catch {
+              draftOpt = null;
+            }
+          }
+          await store.casPut(cur.rev, newBytes, { draft: draftOpt, syncBase: null });
+          if (!h.dead) {
+            h.version = 2;
+            h.key = dekKey;
+            h.rev = newRev;
+            h.model = model2;
+            h.keyEpoch = epoch;
+            h.masterId = epoch;
+            h.slots = [pwSlot];
+            h.salt = newSalt;
+            h.iterations = 0;
+          }
+          updateHwm(cur.vaultId, newRev);
+          send({ type: 'master-changed', rev: newRev, tab: tabId });
+          if (head === h) emit({ type: 'model', state });
+          return { ok: true, rev: newRev, converted: true, migrated: true };
+        }
+        let rev = cur.rev;
+        let migrated = false;
+        if (rewrap) {
+          const moved = await migratePasswordKdf(cur, opened, masterString, true);
+          if (!moved) return { ok: false, code: 'KDF_WEAK' };
+          cur = moved;
+          rev = moved.rev;
+          h.rev = rev;
+          h.slots = slotBytes(moved);
+          migrated = true;
+          updateHwm(cur.vaultId, rev);
+        }
+        if (bump) {
+          const r = await commitRun(h, (m, env) => (m.schema === 2 ? m : { ...migrateToSchema2(m, env.now), updatedAt: env.now }));
+          if (!r.ok) return r;
+          rev = r.rev;
+          migrated = true;
+        }
+        return { ok: true, rev, converted: false, migrated };
+      } catch (e) {
+        return { ok: false, code: sesCode(e, 'FAILED') };
+      } finally {
+        if (secret) wipeBytes(secret);
+        if (secret2) wipeBytes(secret2);
+        if (newRaw) wipeBytes(newRaw);
+        if (opened) {
+          if (opened.rawDek) wipeBytes(opened.rawDek);
+          if (opened.plain) wipeBytes(opened.plain);
+        }
+      }
+    });
+  }
+
+  /** Header-only parse of a downloaded SYNC container (no KDF). Returns {parsedR} or {fail: result}. */
+  function parseRemote(remoteBytes) {
+    let parsedR;
+    try {
+      parsedR = parseContainer(remoteBytes, { allowedTypes: [CONTAINER_TYPE.SYNC] });
+    } catch {
+      return { fail: { ok: false, code: 'CORRUPT' } };
+    }
+    return { parsedR };
+  }
+
+  /** The new LOCAL, SYNCBASE and DRAFT bytes for a vault that now uses the remote's key; trial unwrap and decrypt BEFORE anything is written. */
+  async function sealForRemoteKey(h, parsedR, opened, merged, baseModel, oldKey, createdAt, newRev) {
+    const slotRaw = parsedR.slots[0].raw;
+    const plaintext = serializeModel(merged);
+    const basePlain = serializeModel(baseModel);
+    try {
+      const seal = (type, pt, rev, at) => encryptContainerV2(opened.key, { type, vaultId: parsedR.vaultId, keyEpoch: parsedR.keyEpoch, rev, createdAt: at, slots: [slotRaw], plaintext: pt });
+      const bytes = await seal(CONTAINER_TYPE.LOCAL, plaintext, newRev, createdAt);
+      const baseBytes = await seal(CONTAINER_TYPE.SYNCBASE, basePlain, parsedR.rev, createdAt);
+      const check = parseContainer(bytes, { allowedTypes: [CONTAINER_TYPE.LOCAL] });
+      const checkBase = parseContainer(baseBytes, { allowedTypes: [CONTAINER_TYPE.SYNCBASE] });
+      const got = await unwrapWithKek(check, opened.kek);
+      const body = await decryptContainer(opened.key, check);
+      const bodyBase = await decryptContainer(opened.key, checkBase);
+      const good = check.slots.length === 1 && equalBytes(got, opened.rawDek) && equalBytes(body, plaintext) && equalBytes(bodyBase, basePlain);
+      wipeBytes(got);
+      wipeBytes(body);
+      wipeBytes(bodyBase);
+      if (!good) return null;
+      let draft;
+      const draftBytes = await store.getDraft();
+      if (draftBytes !== null) {
+        try {
+          const dplain = await decryptContainer(oldKey, parseContainer(draftBytes, { allowedTypes: [CONTAINER_TYPE.DRAFT] }));
+          draft = await seal(CONTAINER_TYPE.DRAFT, dplain, newRev, now());
+          wipeBytes(dplain);
+        } catch {
+          draft = null;
+        }
+      }
+      return { bytes, baseBytes, draft };
+    } finally {
+      wipeBytes(plaintext);
+      wipeBytes(basePlain);
+    }
+  }
+
+  /** In-place switch of the open head to the remote's key (only after the store transaction completed). */
+  function adoptHead(h, parsedR, opened, merged, newRev, createdAt, droppedPrf) {
+    if (h.version === 2 && h.keyEpoch) retire(h.vaultId, h.keyEpoch); // the epoch this device leaves is never adopted again
+    if (!h.dead) {
+      h.key = opened.key;
+      h.model = merged;
+      h.rev = newRev;
+      h.vaultId = parsedR.vaultId;
+      h.version = 2;
+      h.createdAt = createdAt;
+      h.keyEpoch = parsedR.keyEpoch;
+      h.masterId = parsedR.keyEpoch;
+      h.slots = [parsedR.slots[0].raw];
+      h.salt = parsedR.salt;
+      h.iterations = 0;
+    }
+    updateHwm(parsedR.vaultId, newRev);
+    markMaster();
+    masterChangeNote = { droppedPrf };
+    send({ type: 'master-changed', rev: newRev, tab: tabId });
+    if (head === h) emit({ type: 'model', state });
+  }
+
+  /**
+   * Joins the vault found on Drive (another vault id): this device switches to it. Items here are merged in once (same id and same
+   * content: skipped; same id, different content: a copy "(from this device)"; categories match by name). The remote PASSWORD slot,
+   * vault id, key epoch and creation time replace the local ones; every PRF slot is dropped. Trial unwrap and decrypt first, then ONE
+   * transaction writes vault + SYNCBASE (= the remote model) + draft. opts.keepLocalMaster (a new master string): afterwards the same
+   * flow rotates the master to it (a second, separate safe commit). Returns {ok, removedCredIds, stats, rev, rotated, rotateCode?}.
+   */
+  function joinRemote(remoteBytes, masterString, opts) {
+    if (state !== 'DaMo' || !head) return Promise.resolve(sesNotOpen());
+    const h = head;
+    const keep = opts && opts.keepLocalMaster;
+    touch();
+    return enqueue(h, async () => {
+      if (h.dead || !h.key) return sesNotOpen();
+      let secret = null;
+      let opened = null;
+      try {
+        if (keep !== undefined) {
+          try {
+            wipeBytes(normalizeSecret(keep));
+          } catch {
+            return { ok: false, code: 'BAD_SECRET' };
+          }
+        }
+        const pre = parseRemote(remoteBytes);
+        if (pre.fail) return pre.fail;
+        const parsedR = pre.parsedR;
+        if (equalBytes(parsedR.vaultId, h.vaultId)) return { ok: false, code: 'SAME_VAULT' };
+        if (isStaleRemote(parsedR)) return { ok: false, code: 'ROLLBACK' }; // before any master attempt
+        const local = await readStoredFor(h);
+        if (local.fail) return local.fail;
+        const cur = local.cur;
+        const att = await store.beginAttempt(now());
+        guard = att.guard;
+        if (!att.counted) return { ok: false, code: 'WAIT', waitMs: getUnlockWait() };
+        const wrong = () => ({ ok: false, code: 'WRONG_PASSWORD', failCount: guard.failCount, waitMs: getUnlockWait() });
+        try {
+          secret = normalizeSecret(masterString);
+        } catch {
+          return wrong();
+        }
+        try {
+          opened = await sesOpenMaster(parsedR, secret);
+        } catch (e) {
+          const kc = sesKdfCode(e);
+          return kc ? { ok: false, code: kc } : wrong();
+        }
+        await store.resetGuard();
+        guard = { failCount: 0, nextAllowedAt: 0, lastFailAt: 0 };
+        let modelR;
+        try {
+          modelR = parseModel(opened.plain);
+        } catch {
+          return { ok: false, code: 'BAD_DATA' };
+        }
+        const t = now();
+        const baseR = migrateToSchema2(modelR, t);
+        const res = mergeIntoModel(baseR, local.model, { now: t, newId: randomId, conflictSuffix: ' (from this device)' });
+        const merged = { ...res.model, backup: local.model.backup, sync: { remoteRev: parsedR.rev, baseHash: null } };
+        const hwm = store.getHwm();
+        const newRev = Math.max(cur.rev, hwm ? hwm.rev : 0) + 1;
+        const sealed = await sealForRemoteKey(h, parsedR, opened, merged, baseR, h.key, parsedR.createdAt, newRev);
+        if (!sealed) return { ok: false, code: 'VERIFY_FAILED' };
+        const removed = cur.version === 2 ? prfCredentials(cur).map((c) => c.credId) : [];
+        try {
+          await store.replaceVault(cur.rev, toBase64(cur.vaultId), sealed.bytes, { draft: sealed.draft, syncBase: sealed.baseBytes });
+        } catch (e) {
+          return { ok: false, code: sesCode(e, 'FAILED') };
+        }
+        adoptHead(h, parsedR, opened, merged, newRev, parsedR.createdAt, removed.length > 0);
+        store.setMaxSeenRemoteRev(toBase64(parsedR.vaultId), parsedR.rev);
+        store.setSyncEnabled(true);
+        const out = { ok: true, removedCredIds: removed, stats: res.stats, rev: newRev, rotated: false };
+        if (keep !== undefined) {
+          const rot = await changeRun(h, masterString, keep);
+          if (rot.ok) {
+            out.rotated = true;
+            out.rev = rot.rev;
+          } else {
+            out.rotateCode = rot.code;
+          }
+        }
+        return out;
+      } catch (e) {
+        return { ok: false, code: sesCode(e, 'FAILED') };
+      } finally {
+        if (secret) wipeBytes(secret);
+        if (opened) {
+          if (opened.rawDek) wipeBytes(opened.rawDek);
+          if (opened.plain) wipeBytes(opened.plain);
+        }
+      }
+    });
+  }
+
+  /**
+   * The same vault on Drive has a NEW key epoch (another device changed the master or turned fingerprint off). With the new master:
+   * unwrap the new key, merge the remote with this device's items (three-way only with a base that is a proven ancestor of the remote,
+   * else no base: nothing is deleted, changes on both sides become conflict copies), write the remote PASSWORD slot, drop this device's
+   * PRF slots, re-encrypt the base (= the remote model) and the draft: ONE transaction. Returns {ok, removedCredIds, conflicts, rev}.
+   */
+  function adoptRemoteKey(remoteBytes, masterString) {
+    if (state !== 'DaMo' || !head) return Promise.resolve(sesNotOpen());
+    const h = head;
+    touch();
+    return enqueue(h, async () => {
+      if (h.dead || !h.key) return sesNotOpen();
+      let secret = null;
+      let opened = null;
+      try {
+        const pre = parseRemote(remoteBytes);
+        if (pre.fail) return pre.fail;
+        const parsedR = pre.parsedR;
+        if (h.version !== 2) return { ok: false, code: 'NOT_ENABLED' };
+        if (!equalBytes(parsedR.vaultId, h.vaultId)) return { ok: false, code: 'OTHER_VAULT' };
+        if (equalBytes(parsedR.keyEpoch, h.keyEpoch)) return { ok: false, code: 'SAME_EPOCH' };
+        if (isStaleRemote(parsedR) ) return { ok: false, code: 'ROLLBACK' }; // an old copy re-uploaded: never a new master
+        const local = await readStoredFor(h);
+        if (local.fail) return local.fail;
+        const cur = local.cur;
+        const oldBase = await readBaseModel(h.key, cur.vaultId, cur.keyEpoch);
+        const att = await store.beginAttempt(now());
+        guard = att.guard;
+        if (!att.counted) return { ok: false, code: 'WAIT', waitMs: getUnlockWait() };
+        const wrong = () => ({ ok: false, code: 'WRONG_PASSWORD', failCount: guard.failCount, waitMs: getUnlockWait() });
+        try {
+          secret = normalizeSecret(masterString);
+        } catch {
+          return wrong();
+        }
+        try {
+          opened = await sesOpenMaster(parsedR, secret);
+        } catch (e) {
+          const kc = sesKdfCode(e);
+          return kc ? { ok: false, code: kc } : wrong();
+        }
+        await store.resetGuard();
+        guard = { failCount: 0, nextAllowedAt: 0, lastFailAt: 0 };
+        let modelR;
+        try {
+          modelR = migrateToSchema2(parseModel(opened.plain), now());
+        } catch {
+          return { ok: false, code: 'BAD_DATA' };
+        }
+        const base = await chooseBase({ remote: modelR, base: oldBase });
+        const t = now();
+        const res = mergeThreeWay(base, local.model, modelR, t, { idGen: randomId });
+        const merged = { ...res.merged, sync: { remoteRev: parsedR.rev, baseHash: null } };
+        const hwm = store.getHwm();
+        const newRev = Math.max(cur.rev, hwm ? hwm.rev : 0) + 1;
+        const sealed = await sealForRemoteKey(h, parsedR, opened, merged, modelR, h.key, cur.createdAt, newRev);
+        if (!sealed) return { ok: false, code: 'VERIFY_FAILED' };
+        const removed = prfCredentials(cur).map((c) => c.credId);
+        try {
+          await store.casPut(cur.rev, sealed.bytes, { draft: sealed.draft, syncBase: sealed.baseBytes });
+        } catch (e) {
+          return { ok: false, code: sesCode(e, 'FAILED') };
+        }
+        adoptHead(h, parsedR, opened, merged, newRev, cur.createdAt, removed.length > 0);
+        store.setMaxSeenRemoteRev(toBase64(parsedR.vaultId), parsedR.rev);
+        return { ok: true, removedCredIds: removed, conflicts: res.conflicts.length, rev: newRev };
+      } catch (e) {
+        return { ok: false, code: sesCode(e, 'FAILED') };
+      } finally {
+        if (secret) wipeBytes(secret);
+        if (opened) {
+          if (opened.rawDek) wipeBytes(opened.rawDek);
+          if (opened.plain) wipeBytes(opened.plain);
+        }
+      }
+    });
+  }
+
+  /** Disconnect: forget the sync base, the revision guard and the switch; the model's sync fields go back to empty. The vault stays schema 2. */
+  function resetSync() {
+    if (state !== 'DaMo' || !head) return Promise.resolve(sesNotOpen());
+    const h = head;
+    touch();
+    return enqueue(h, async () => {
+      if (h.dead) return sesNotOpen();
+      try {
+        if (h.version === 2) {
+          try {
+            await store.putSyncBase(null, h.keyEpoch);
+          } catch (e) {
+            if (!(e instanceof StoreError) || e.code !== 'MASTER_CHANGED') throw e;
+          }
+        }
+        store.setSyncEnabled(false);
+        store.setMaxSeenRemoteRev(sesVaultB64(h), 0, true);
+        const m = h.model;
+        if (m && m.schema === 2 && m.sync && (m.sync.remoteRev !== 0 || m.sync.baseHash !== null)) {
+          const r = await commitRun(h, (cur) => (cur.schema === 2 ? { ...cur, sync: { remoteRev: 0, baseHash: null } } : cur));
+          if (!r.ok) return r;
+        }
+        return { ok: true };
+      } catch (e) {
+        return { ok: false, code: sesCode(e, 'FAILED') };
       }
     });
   }
@@ -3979,6 +5026,17 @@ function createSession(deps) {
     },
     exportBackup,
     restoreVault,
+    syncSnapshot,
+    openRemote,
+    sealRemote,
+    getSyncBase,
+    applySyncResult,
+    enableSync,
+    joinRemote,
+    adoptRemoteKey,
+    resetSync,
+    isSyncEnabled: () => (store ? store.getSyncEnabled() : readSyncEnabled()),
+    setSyncEnabled: (on) => (store ? store.setSyncEnabled(on === true) : false),
     applyImport,
     saveDraft,
     loadDraft,
@@ -4026,7 +5084,7 @@ const vi = {
   'theme.dark': 'Tối',
 
   'welcome.title': 'Chào mừng đến Vault V2',
-  'welcome.lead': 'Một cuốn sổ két riêng, lưu ngay trong trình duyệt này. Dữ liệu được mã hóa và không rời khỏi máy bạn.',
+  'welcome.lead': "Một cuốn sổ két riêng, lưu ngay trong trình duyệt này. Dữ liệu được mã hóa trên máy bạn và mặc định không rời khỏi máy. Nếu bạn tự bật đồng bộ Google Drive, Google chỉ giữ một file đã mã hóa: Google thấy tài khoản Google, kích thước và giờ của file, địa chỉ IP, nhưng không thấy master, các mục hay tên dịch vụ.",
   'welcome.create': 'Tạo kho mới',
 
   'create.title': 'Tạo kho mới',
@@ -4605,6 +5663,127 @@ const vi = {
   'bio.enrolGo': "Mở khóa và bật vân tay",
   'bio.enrolBusy': "Đang bật…",
   'bio.errProvider': "Passkey đã được tạo, nhưng nơi lưu passkey của bạn (ví dụ Bitwarden) không trả về kết quả PRF mà mở khóa bằng vân tay cần. Chưa bật gì và kho không bị thay đổi. Hãy chọn Google Password Manager làm nơi lưu passkey (Cài đặt Android > Mật khẩu, passkey và tài khoản > Dịch vụ ưu tiên, hoặc chọn Google Password Manager trong hộp chọn) rồi thử lại. Một passkey tên \"Vault V2\" có thể đã được lưu trong ứng dụng kia; bạn có thể xóa nó ở đó.",
+  'sync.rowTitle': "Đồng bộ Google Drive",
+  'sync.title': "Đồng bộ Google Drive",
+  'sync.rowOff': "Đang tắt",
+  'sync.rowOn': "Đã bật",
+  'sync.rowAt': "Đã đồng bộ: {time}",
+  'sync.rowSyncing': "Đang đồng bộ…",
+  'sync.rowAttention': "Cần bạn xử lý",
+  'sync.rowError': "Chưa đồng bộ được",
+  'sync.lead': "Giữ một bản kho đã mã hóa trong Google Drive của bạn để dùng trên nhiều thiết bị. Kho vẫn mở bằng master; Google chỉ giữ một file đã mã hóa.",
+  'sync.seesTitle': "Google thấy gì?",
+  'sync.seesYes': "Google thấy: tài khoản Google của bạn, một file đã mã hóa, kích thước và giờ của file, địa chỉ IP và tần suất đồng bộ.",
+  'sync.seesNo': "Google không thấy: master, các mục hay tên dịch vụ trong kho.",
+  'sync.seesRisk': "Bất kỳ ai vào được tài khoản Google đó đều có thể tải file về và thử đoán master ngoại tuyến (Argon2id làm việc này chậm đi), nên master phải mạnh.",
+  'sync.enable': "Bật đồng bộ",
+  'sync.signinTitle': "Đăng nhập Google trước",
+  'sync.signinText': "Bạn sẽ được chuyển sang trang đăng nhập của Google, nên kho sẽ bị khóa khi rời trang này. Sau khi quay lại, hãy mở khóa bằng master rồi tiếp tục bật đồng bộ.",
+  'sync.signinButton': "Đăng nhập Google (kho sẽ khóa)",
+  'sync.signinBusy': "Đang chuyển sang Google…",
+  'sync.signinFail': "Chưa mở được trang đăng nhập Google. Chưa có gì thay đổi.",
+  'sync.cancel': "Hủy",
+  'sync.setupTitle': "Xác nhận bật đồng bộ",
+  'sync.setupLead': "Các bước dưới đây KHÔNG hoàn tác được. Hãy đọc kỹ rồi xác nhận.",
+  'sync.stepConvert': "Kho của bạn được chuyển sang định dạng file mới (v2). Không chuyển ngược lại được.",
+  'sync.stepSchema': "Cách lưu dữ liệu trong kho được nâng cấp (lược đồ 2) để nhớ các mục đã xóa và đồng bộ đúng. Không hạ lại được.",
+  'sync.stepUpload': "Lần đầu tải lên Google Drive một file kho đã mã hóa (chỉ mở được bằng master của bạn, không chứa vân tay).",
+  'sync.stepDup': "Nếu hai thiết bị cùng bật đồng bộ một lúc, thiết bị đến sau sẽ tự xóa file trùng mà nó vừa tạo rồi chuyển sang tham gia kho đã có.",
+  'sync.backupNow': "Sao lưu ngay",
+  'sync.backupAck': "Tôi đã có bản sao lưu mới của kho này",
+  'sync.masterLabel': "Master của kho này",
+  'sync.masterHint': "Gõ master để xác nhận. Lần gõ này được tính vào giới hạn thử sai.",
+  'sync.pruneLabel': "Cho phép xóa các bản cũ của file trên Drive sau mỗi lần đổi khóa (đổi master hoặc tắt vân tay). Nên bật: nếu không, Drive vẫn giữ lịch sử file mã hóa bằng khóa cũ.",
+  'sync.setupSubmit': "Bật đồng bộ và tải lên lần đầu",
+  'sync.setupBusy': "Đang bật đồng bộ…",
+  'sync.enabledFlash': "Đã bật đồng bộ Google Drive.",
+  'sync.errWrong': "Master chưa đúng. Chưa có gì thay đổi.",
+  'sync.errWait': "Bạn đã gõ sai quá nhiều lần. Bạn có thể thử lại sau {seconds} giây.",
+  'sync.errWeak': "Master của kho này đang dùng cách bảo vệ cũ (PBKDF2) vì thiết bị chưa chạy được Argon2id. File tải lên Drive sẽ dễ bị đoán master ngoại tuyến hơn, nên chưa tải lên. Hãy mở kho trên thiết bị hoặc trình duyệt chạy được Argon2id rồi thử lại. Thiết bị này vẫn tham gia được kho Argon2id đã có trên Drive.",
+  'sync.errKdf': "Thiết bị này không đủ bộ nhớ để kiểm tra master. Chưa có gì thay đổi.",
+  'sync.errOffline': "Không có mạng hoặc không nối được Google. Chưa có gì thay đổi.",
+  'sync.errAuth': "Phiên đăng nhập Google đã hết hạn. Hãy đăng nhập lại.",
+  'sync.errGeneric': "Chưa làm được. Kho trên máy không bị thay đổi.",
+  'sync.statusTitle': "Trạng thái",
+  'sync.stIdle': "Đã đồng bộ.",
+  'sync.stSyncing': "Đang đồng bộ…",
+  'sync.stOffline': "Đang không có mạng. Sẽ thử lại khi có mạng.",
+  'sync.stError': "Lần đồng bộ gần nhất không thành công. Dữ liệu trên máy vẫn còn nguyên.",
+  'sync.stRace': "Một thiết bị khác đang ghi liên tục nên chưa đồng bộ xong. Sẽ thử lại.",
+  'sync.stLocked': "Kho đang khóa nên đồng bộ tạm dừng.",
+  'sync.stNeedAuth': "Đồng bộ đang tạm dừng vì chưa đăng nhập Google.",
+  'sync.lastAt': "Đồng bộ gần nhất: {time}",
+  'sync.lastNever': "Chưa đồng bộ lần nào.",
+  'sync.conflicts': "Có {count} mục xung đột: cả hai bản đều được giữ lại. Hãy xem và xóa bản không cần.",
+  'sync.now': "Đồng bộ ngay",
+  'sync.nowBusy': "Đang đồng bộ…",
+  'sync.needAuthTitle': "Cần đăng nhập lại Google",
+  'sync.needAuthText': "Phiên đăng nhập hết hạn nên đồng bộ tạm dừng. Đăng nhập lại sẽ chuyển sang Google và khóa kho; sau khi mở khóa, đồng bộ tiếp tục.",
+  'sync.reauth': "Đăng nhập lại (kho sẽ khóa)",
+  'sync.joinTitle': "Drive đã có kho của thiết bị khác",
+  'sync.joinExplain': "Google Drive đã có kho của một thiết bị khác. Thiết bị này sẽ chuyển sang kho đó. Các mục đang có ở đây được nhập sang một lần. Master hiện tại của thiết bị này sẽ không còn mở được kho (trừ khi bạn chọn giữ nó ở dưới). Vân tay trên thiết bị này sẽ bị tắt.",
+  'sync.joinAck': "Tôi đã có bản sao lưu mới của kho trên thiết bị này",
+  'sync.joinChoice': "Dùng master nào sau khi chuyển?",
+  'sync.joinChoiceA': "Dùng master của kho trên Drive",
+  'sync.joinChoiceB': "Giữ master của máy này",
+  'sync.joinHintA': "Thiết bị này dùng master của kho trên Drive. Master hiện tại của máy này không còn mở được kho. Muốn đổi sau thì đổi master trong Cài đặt.",
+  'sync.joinHintB': "Bạn gõ cả hai master. Thiết bị này tham gia bằng master của Drive, rồi đổi ngay sang master của máy này và tải lên. Thiết bị kia sẽ bị hỏi master mới ở lần đồng bộ tới, và chỉ được bảo vệ bởi master mới sau khi nhập nó.",
+  'sync.joinRemoteLabel': "Master của kho trên Drive",
+  'sync.joinLocalLabel': "Master hiện tại của máy này (sẽ giữ lại)",
+  'sync.joinSubmit': "Chuyển thiết bị này sang kho đồng bộ",
+  'sync.joinBusy': "Đang chuyển…",
+  'sync.joinErrWrongA': "Master của kho trên Drive chưa đúng. Chưa có gì thay đổi.",
+  'sync.joinErrWrongB': "Một trong hai master chưa đúng. Chưa có gì thay đổi.",
+  'sync.joinDoneTitle': "Đã chuyển sang kho đồng bộ",
+  'sync.joinDoneText': "Các mục của máy này đã được nhập; lần đồng bộ tới sẽ tải chúng lên. Vân tay trên máy này đã tắt: hãy xóa passkey \"Vault V2\" cũ trong trình quản lý passkey rồi bật lại vân tay ở Cài đặt.",
+  'sync.adoptTitle': "Master đã được đổi ở thiết bị khác",
+  'sync.adoptText': "Một thiết bị khác đã đổi master (hoặc tắt vân tay) của kho đồng bộ. Hãy gõ master MỚI để thiết bị này theo kịp. Cho đến lúc đó thiết bị này vẫn mở được bằng master cũ; nếu bạn đổi master vì bị lộ, thiết bị này chỉ được bảo vệ sau khi nhập master mới.",
+  'sync.adoptLabel': "Master mới",
+  'sync.adoptSubmit': "Dùng master mới",
+  'sync.adoptBusy': "Đang cập nhật…",
+  'sync.adoptErrWrong': "Master mới chưa đúng. Chưa có gì thay đổi.",
+  'sync.adoptDone': "Đã cập nhật master. Vân tay trên máy này (nếu có) đã tắt, hãy bật lại ở Cài đặt.",
+  'sync.rollbackTitle': "Bản trên Drive cũ hơn bản đã thấy trước đó",
+  'sync.rollbackText': "File trên Drive cũ hơn bản mà thiết bị này từng thấy. Có thể ai đó đã khôi phục bản cũ, hoặc tài khoản Google bị can thiệp. Đồng bộ đã dừng; dữ liệu trên máy vẫn còn nguyên.",
+  'sync.missingTitle': "Không thấy file kho trên Drive",
+  'sync.missingText': "File đồng bộ trên Drive đã bị xóa hoặc không còn. Đồng bộ đã dừng; dữ liệu trên máy vẫn còn nguyên.",
+  'sync.overwrite': "Ghi đè Drive bằng bản máy này",
+  'sync.overwriteTitle': "Ghi đè Drive?",
+  'sync.overwriteText': "Bản trên Drive (nếu còn) sẽ bị thay bằng bản của thiết bị này. Thay đổi nào chỉ có trên Drive sẽ mất. Không hoàn tác được.",
+  'sync.overwriteYes': "Ghi đè Drive",
+  'sync.overwriteNo': "Giữ nguyên",
+  'sync.overwriteBusy': "Đang ghi đè…",
+  'sync.overwriteDone': "Đã ghi đè Drive bằng bản của máy này.",
+  'sync.discTitle': "Ngắt kết nối",
+  'sync.discText': "Ngừng đồng bộ và thu hồi quyền của ứng dụng với Google Drive. Kho trên máy này vẫn dùng bình thường.",
+  'sync.discDelete': "Xóa luôn file kho và các bản cũ của nó trên Drive",
+  'sync.discButton': "Ngắt kết nối",
+  'sync.discConfirmTitle': "Ngắt kết nối đồng bộ?",
+  'sync.discConfirmKeep': "Thiết bị này sẽ ngừng đồng bộ. File trên Drive được giữ lại.",
+  'sync.discConfirmDelete': "Thiết bị này ngừng đồng bộ, còn file kho và các bản cũ trên Drive sẽ bị XÓA. Các thiết bị khác sẽ không đồng bộ được nữa. Không hoàn tác được.",
+  'sync.discYes': "Ngắt kết nối",
+  'sync.discNo': "Hủy",
+  'sync.discBusy': "Đang ngắt kết nối…",
+  'sync.discDone': "Đã ngắt kết nối đồng bộ.",
+  'sync.discErr': "Chưa ngắt kết nối hoàn toàn được (có thể chưa xóa được file trên Drive). Hãy thử lại.",
+  'sync.bannerOpen': "Mở đồng bộ",
+  'sync.bannerNeedAuth': "Đăng nhập lại Google để đồng bộ tiếp.",
+  'sync.bannerNeedsMaster': "Master đã đổi ở thiết bị khác. Gõ master mới để đồng bộ tiếp.",
+  'sync.bannerJoin': "Drive có kho của thiết bị khác. Cần bạn xác nhận để tham gia.",
+  'sync.bannerRollback': "Bản trên Drive cũ hơn bản đã thấy. Đồng bộ đã dừng.",
+  'sync.bannerMissing': "Không thấy file đồng bộ trên Drive. Đồng bộ đã dừng.",
+  'sync.afterOk': "Đã đăng nhập Google. Hãy mở khóa kho để tiếp tục đồng bộ.",
+  'sync.afterDenied': "Google Drive chưa được cấp quyền nên chưa bật được đồng bộ. Chưa có gì thay đổi.",
+  'sync.afterNeedSignin': "Cần đăng nhập lại Google. Hãy mở khóa kho rồi vào Cài đặt, Đồng bộ Google Drive để đăng nhập.",
+  'sync.afterError': "Đăng nhập Google chưa thành công. Chưa có gì thay đổi.",
+  'sync.lockNeedsMaster': "Master đã được đổi ở thiết bị khác. Sau khi mở khóa, hãy vào Cài đặt, Đồng bộ Google Drive và gõ master mới.",
+  'sync.signinNotConfigured': "Đồng bộ Google Drive chưa được cấu hình trong bản này (chưa có mã ứng dụng Google). Chưa có gì thay đổi.",
+  'sync.errMigrate': "Kho này cần được nâng cấp trước khi đồng bộ. Hãy gõ master và xác nhận các bước ở trên.",
+  'sync.errQuota': "Google Drive đã đầy. Hãy giải phóng dung lượng rồi đồng bộ lại.",
+  'sync.errForbidden': "Google từ chối quyền truy cập file đồng bộ. Hãy ngắt kết nối rồi đăng nhập lại.",
+  'sync.stQuota': "Google Drive đã đầy nên chưa đồng bộ được. Hãy giải phóng dung lượng; dữ liệu trên máy vẫn còn nguyên.",
+  'sync.stForbidden': "Google từ chối quyền truy cập file đồng bộ. Hãy ngắt kết nối (bên dưới) rồi đăng nhập lại.",
+  'sync.overwriteChanged': "Drive vừa thay đổi so với lúc bạn xem nên chưa ghi đè gì. Hãy đọc lại trạng thái mới.",
 };
 
 // ===== src/i18n/en.js =====
@@ -4634,7 +5813,7 @@ const en = {
   'theme.dark': 'Dark',
 
   'welcome.title': 'Welcome to Vault V2',
-  'welcome.lead': 'A private strongbox that lives in this browser. Your data is encrypted and never leaves your device.',
+  'welcome.lead': "A private strongbox that lives in this browser. Your data is encrypted on your device and by default never leaves it. If you choose to turn on Google Drive sync, Google keeps only one encrypted file: Google can see your Google account, the size and times of the file and your IP address, but not your master password, your items or service names.",
   'welcome.create': 'Create a new vault',
 
   'create.title': 'Create a new vault',
@@ -5213,6 +6392,127 @@ const en = {
   'bio.enrolGo': "Unlock and turn on fingerprint unlock",
   'bio.enrolBusy': "Turning on…",
   'bio.errProvider': "The passkey was created, but your passkey provider (for example Bitwarden) did not give the PRF result that fingerprint unlock needs. Nothing was turned on and the vault is unchanged. Choose Google Password Manager as the provider (Android Settings > Passwords, passkeys & accounts > Preferred service, or pick Google Password Manager in the provider chooser) and try again. A passkey named \"Vault V2\" may have been saved in the other app; you can delete it there.",
+  'sync.rowTitle': "Google Drive sync",
+  'sync.title': "Google Drive sync",
+  'sync.rowOff': "Off",
+  'sync.rowOn': "On",
+  'sync.rowAt': "Synced: {time}",
+  'sync.rowSyncing': "Syncing…",
+  'sync.rowAttention': "Needs your attention",
+  'sync.rowError': "Could not sync",
+  'sync.lead': "Keep an encrypted copy of your vault in your own Google Drive so you can use it on several devices. The vault still opens with your master password; Google only keeps one encrypted file.",
+  'sync.seesTitle': "What can Google see?",
+  'sync.seesYes': "Google can see: your Google account, one encrypted file, its size and times, your IP addresses and how often you sync.",
+  'sync.seesNo': "Google cannot see: your master password, your items or the names of your services.",
+  'sync.seesRisk': "Anyone who can get into that Google account can download the file and try to guess the master password offline (Argon2id slows this down), so the master password must be strong.",
+  'sync.enable': "Turn on sync",
+  'sync.signinTitle': "Sign in to Google first",
+  'sync.signinText': "You will be taken to Google's sign-in page, so leaving this page locks the vault. When you are back, unlock with your master password and carry on turning sync on.",
+  'sync.signinButton': "Sign in to Google (locks the vault)",
+  'sync.signinBusy': "Going to Google…",
+  'sync.signinFail': "Could not open the Google sign-in page. Nothing was changed.",
+  'sync.cancel': "Cancel",
+  'sync.setupTitle': "Confirm turning on sync",
+  'sync.setupLead': "The steps below CANNOT be undone. Read them carefully, then confirm.",
+  'sync.stepConvert': "Your vault is converted to the new file format (v2). It cannot be converted back.",
+  'sync.stepSchema': "The way data is stored in the vault is upgraded (schema 2) so deleted items are remembered and sync stays correct. It cannot be downgraded.",
+  'sync.stepUpload': "The first upload sends one encrypted vault file to Google Drive (it opens only with your master password and holds no fingerprint data).",
+  'sync.stepDup': "If two devices turn sync on at the same moment, the one that finishes second automatically deletes the duplicate file it just created and joins the existing vault instead.",
+  'sync.backupNow': "Back up now",
+  'sync.backupAck': "I have a fresh backup of this vault",
+  'sync.masterLabel': "Master password of this vault",
+  'sync.masterHint': "Type the master password to confirm. This attempt counts toward the wrong-attempt limit.",
+  'sync.pruneLabel': "Allow deleting old versions of the file on Drive after each key change (changing the master password or turning off fingerprint). Recommended: otherwise Drive keeps the history of files encrypted with the old key.",
+  'sync.setupSubmit': "Turn on sync and upload",
+  'sync.setupBusy': "Turning on sync…",
+  'sync.enabledFlash': "Google Drive sync is on.",
+  'sync.errWrong': "The master password is not right. Nothing was changed.",
+  'sync.errWait': "Too many wrong attempts. You can try again in {seconds} seconds.",
+  'sync.errWeak': "This vault's master password uses the older protection (PBKDF2) because this device cannot run Argon2id. A file uploaded to Drive would be easier to guess offline, so nothing was uploaded. Open the vault on a device or browser that can run Argon2id and try again. This device can still join an Argon2id vault that is already on Drive.",
+  'sync.errKdf': "This device does not have enough memory to check the master password. Nothing was changed.",
+  'sync.errOffline': "No network, or Google could not be reached. Nothing was changed.",
+  'sync.errAuth': "The Google sign-in has expired. Please sign in again.",
+  'sync.errGeneric': "That did not work. The vault on this device was not changed.",
+  'sync.statusTitle': "Status",
+  'sync.stIdle': "Up to date.",
+  'sync.stSyncing': "Syncing…",
+  'sync.stOffline': "No network right now. Sync will try again when you are back online.",
+  'sync.stError': "The last sync did not work. The data on this device is untouched.",
+  'sync.stRace': "Another device keeps writing, so sync did not finish. It will try again.",
+  'sync.stLocked': "The vault is locked, so sync is paused.",
+  'sync.stNeedAuth': "Sync is paused because you are not signed in to Google.",
+  'sync.lastAt': "Last synced: {time}",
+  'sync.lastNever': "Not synced yet.",
+  'sync.conflicts': "{count} items had conflicting edits: both versions were kept. Please review them and delete the one you do not need.",
+  'sync.now': "Sync now",
+  'sync.nowBusy': "Syncing…",
+  'sync.needAuthTitle': "Sign in to Google again",
+  'sync.needAuthText': "The sign-in has expired, so sync is paused. Signing in again takes you to Google and locks the vault; after you unlock, sync carries on.",
+  'sync.reauth': "Sign in again (locks the vault)",
+  'sync.joinTitle': "Drive already has another device's vault",
+  'sync.joinExplain': "Google Drive already has another device's vault. This device will switch to it. The items here are imported once. This device's current master password will no longer open the vault (unless you choose to keep it below). Fingerprint unlock on this device will be turned off.",
+  'sync.joinAck': "I have a fresh backup of the vault on this device",
+  'sync.joinChoice': "Which master password to use afterwards?",
+  'sync.joinChoiceA': "Use the Drive vault's master password",
+  'sync.joinChoiceB': "Keep this device's master password",
+  'sync.joinHintA': "This device uses the Drive vault's master password. This device's current master password no longer opens the vault. To change it later, use Change master password in Settings.",
+  'sync.joinHintB': "You type both master passwords. This device joins with the Drive vault's master password, then switches at once to this device's master password and uploads. The other device will be asked for the new master password at its next sync, and is only protected by the new one after entering it.",
+  'sync.joinRemoteLabel': "Master password of the Drive vault",
+  'sync.joinLocalLabel': "This device's current master password (to keep)",
+  'sync.joinSubmit': "Switch this device to the synced vault",
+  'sync.joinBusy': "Switching…",
+  'sync.joinErrWrongA': "The Drive vault's master password is not right. Nothing was changed.",
+  'sync.joinErrWrongB': "One of the two master passwords is not right. Nothing was changed.",
+  'sync.joinDoneTitle': "Switched to the synced vault",
+  'sync.joinDoneText': "The items on this device were imported; the next sync uploads them. Fingerprint unlock on this device is off: delete the old \"Vault V2\" passkey in your passkey manager, then turn fingerprint on again in Settings.",
+  'sync.adoptTitle': "The master password was changed on another device",
+  'sync.adoptText': "Another device changed the master password (or turned off fingerprint) of the synced vault. Type the NEW master password so this device catches up. Until then this device still opens with the old one; if you changed it because it leaked, this device is only protected once you enter the new one.",
+  'sync.adoptLabel': "New master password",
+  'sync.adoptSubmit': "Use the new master password",
+  'sync.adoptBusy': "Updating…",
+  'sync.adoptErrWrong': "The new master password is not right. Nothing was changed.",
+  'sync.adoptDone': "The master password is updated. Fingerprint unlock on this device (if any) is off; turn it on again in Settings.",
+  'sync.rollbackTitle': "The copy on Drive is older than one seen before",
+  'sync.rollbackText': "The file on Drive is older than a version this device has seen. Someone may have restored an old copy, or the Google account may have been tampered with. Sync has stopped; the data on this device is untouched.",
+  'sync.missingTitle': "The vault file is missing from Drive",
+  'sync.missingText': "The sync file on Drive was deleted or is gone. Sync has stopped; the data on this device is untouched.",
+  'sync.overwrite': "Overwrite Drive with this device's copy",
+  'sync.overwriteTitle': "Overwrite Drive?",
+  'sync.overwriteText': "The copy on Drive (if it still exists) will be replaced by this device's copy. Any change that exists only on Drive will be lost. This cannot be undone.",
+  'sync.overwriteYes': "Overwrite Drive",
+  'sync.overwriteNo': "Keep as it is",
+  'sync.overwriteBusy': "Overwriting…",
+  'sync.overwriteDone': "Drive was overwritten with this device's copy.",
+  'sync.discTitle': "Disconnect",
+  'sync.discText': "Stop syncing and revoke this app's access to Google Drive. The vault on this device keeps working as usual.",
+  'sync.discDelete': "Also delete the vault file and its old versions on Drive",
+  'sync.discButton': "Disconnect",
+  'sync.discConfirmTitle': "Disconnect sync?",
+  'sync.discConfirmKeep': "This device stops syncing. The file on Drive is kept.",
+  'sync.discConfirmDelete': "This device stops syncing, and the vault file and its old versions on Drive are DELETED. Other devices will no longer be able to sync. This cannot be undone.",
+  'sync.discYes': "Disconnect",
+  'sync.discNo': "Cancel",
+  'sync.discBusy': "Disconnecting…",
+  'sync.discDone': "Sync was disconnected.",
+  'sync.discErr': "Disconnecting did not fully work (the file on Drive may not have been deleted). Please try again.",
+  'sync.bannerOpen': "Open sync",
+  'sync.bannerNeedAuth': "Sign in to Google again to keep syncing.",
+  'sync.bannerNeedsMaster': "The master password was changed on another device. Enter the new one to keep syncing.",
+  'sync.bannerJoin': "Drive has another device's vault. It needs your confirmation to join.",
+  'sync.bannerRollback': "The copy on Drive is older than one seen before. Sync has stopped.",
+  'sync.bannerMissing': "The sync file is missing from Drive. Sync has stopped.",
+  'sync.afterOk': "Signed in to Google. Unlock the vault to carry on with sync.",
+  'sync.afterDenied': "Access to Google Drive was not granted, so sync could not be turned on. Nothing was changed.",
+  'sync.afterNeedSignin': "You need to sign in to Google again. Unlock the vault, then go to Settings, Google Drive sync to sign in.",
+  'sync.afterError': "The Google sign-in did not work. Nothing was changed.",
+  'sync.lockNeedsMaster': "The master password was changed on another device. After unlocking, go to Settings, Google Drive sync and enter the new one.",
+  'sync.signinNotConfigured': "Google Drive sync is not configured in this build yet (no Google app ID). Nothing was changed.",
+  'sync.errMigrate': "This vault needs to be upgraded before it can sync. Type the master password and confirm the steps above.",
+  'sync.errQuota': "Google Drive is full. Free some space, then sync again.",
+  'sync.errForbidden': "Google refused access to the sync file. Disconnect, then sign in again.",
+  'sync.stQuota': "Google Drive is full, so sync cannot finish. Free some space; the data on this device is untouched.",
+  'sync.stForbidden': "Google refused access to the sync file. Disconnect (below), then sign in again.",
+  'sync.overwriteChanged': "Drive changed since you looked, so nothing was overwritten. Please read the new state.",
 };
 
 // ===== src/i18n/zh-CN.js =====
@@ -5242,7 +6542,7 @@ const zhCN = {
   'theme.dark': '深色',
 
   'welcome.title': '欢迎使用 Vault V2',
-  'welcome.lead': '一本私人保险本，就存放在此浏览器中。数据经过加密，不会离开你的设备。',
+  'welcome.lead': "一本私人保险本，就存放在此浏览器中。数据在你的设备上加密，默认不会离开设备。如果你自己开启 Google Drive 同步，Google 只保存一个加密文件：Google 能看到你的 Google 账号、文件大小和时间以及 IP 地址，但看不到主密码、条目或服务名称。",
   'welcome.create': '创建新保险库',
 
   'create.title': '创建新保险库',
@@ -5821,6 +7121,127 @@ const zhCN = {
   'bio.enrolGo': "解锁并开启指纹解锁",
   'bio.enrolBusy': "正在开启…",
   'bio.errProvider': "通行密钥已创建，但你的通行密钥提供方（例如 Bitwarden）没有返回指纹解锁所需的 PRF 结果。未开启任何功能，保险库没有变化。请选择 Google 密码管理器作为提供方（Android 设置 > 密码、通行密钥和帐号 > 首选服务，或在选择窗口中选 Google 密码管理器）后重试。另一个应用中可能已保存了名为 \"Vault V2\" 的通行密钥，可在那里删除。",
+  'sync.rowTitle': "Google Drive 同步",
+  'sync.title': "Google Drive 同步",
+  'sync.rowOff': "已关闭",
+  'sync.rowOn': "已开启",
+  'sync.rowAt': "已同步：{time}",
+  'sync.rowSyncing': "正在同步…",
+  'sync.rowAttention': "需要你处理",
+  'sync.rowError': "暂时无法同步",
+  'sync.lead': "在你自己的 Google Drive 中保存一份加密的保险库副本，以便在多台设备上使用。保险库仍用主密码打开，Google 只保存一个加密文件。",
+  'sync.seesTitle': "Google 能看到什么？",
+  'sync.seesYes': "Google 能看到：你的 Google 账号、一个加密文件、文件的大小和时间、IP 地址以及同步的频率。",
+  'sync.seesNo': "Google 看不到：主密码、保险库中的条目或服务名称。",
+  'sync.seesRisk': "任何能登录该 Google 账号的人都可以下载文件并离线尝试猜测主密码（Argon2id 会让这件事变慢），所以主密码必须足够强。",
+  'sync.enable': "开启同步",
+  'sync.signinTitle': "请先登录 Google",
+  'sync.signinText': "你将被带到 Google 的登录页面，离开此页面会锁定保险库。返回后，请用主密码解锁，然后继续开启同步。",
+  'sync.signinButton': "登录 Google（将锁定保险库）",
+  'sync.signinBusy': "正在前往 Google…",
+  'sync.signinFail': "无法打开 Google 登录页面。未做任何更改。",
+  'sync.cancel': "取消",
+  'sync.setupTitle': "确认开启同步",
+  'sync.setupLead': "以下步骤无法撤销。请仔细阅读后再确认。",
+  'sync.stepConvert': "你的保险库将转换为新的文件格式（v2），无法转换回去。",
+  'sync.stepSchema': "保险库中的数据存储方式将升级（架构 2），以便记住已删除的条目并保持同步正确，无法降级。",
+  'sync.stepUpload': "首次上传会把一个加密的保险库文件发送到 Google Drive（只能用你的主密码打开，不含指纹数据）。",
+  'sync.stepDup': "如果两台设备同时开启同步，后完成的那台会自动删除它刚创建的重复文件，并改为加入已有的保险库。",
+  'sync.backupNow': "立即备份",
+  'sync.backupAck': "我已有此保险库的最新备份",
+  'sync.masterLabel': "此保险库的主密码",
+  'sync.masterHint': "输入主密码以确认。此次输入会计入错误尝试次数限制。",
+  'sync.pruneLabel': "允许在每次更换密钥（更改主密码或关闭指纹）后删除 Drive 上该文件的旧版本。建议开启：否则 Drive 会保留用旧密钥加密的文件历史。",
+  'sync.setupSubmit': "开启同步并首次上传",
+  'sync.setupBusy': "正在开启同步…",
+  'sync.enabledFlash': "已开启 Google Drive 同步。",
+  'sync.errWrong': "主密码不正确。未做任何更改。",
+  'sync.errWait': "错误次数过多。请在 {seconds} 秒后重试。",
+  'sync.errWeak': "此保险库的主密码使用较旧的保护方式（PBKDF2），因为这台设备无法运行 Argon2id。上传到 Drive 的文件更容易被离线猜测，所以未上传。请在能运行 Argon2id 的设备或浏览器上打开保险库后重试。这台设备仍可加入 Drive 上已有的 Argon2id 保险库。",
+  'sync.errKdf': "这台设备内存不足，无法验证主密码。未做任何更改。",
+  'sync.errOffline': "没有网络，或无法连接 Google。未做任何更改。",
+  'sync.errAuth': "Google 登录已过期。请重新登录。",
+  'sync.errGeneric': "操作未成功。此设备上的保险库未被更改。",
+  'sync.statusTitle': "状态",
+  'sync.stIdle': "已同步。",
+  'sync.stSyncing': "正在同步…",
+  'sync.stOffline': "当前没有网络。恢复联网后会再次尝试。",
+  'sync.stError': "最近一次同步未成功。此设备上的数据完好无损。",
+  'sync.stRace': "另一台设备在持续写入，所以同步尚未完成。稍后会重试。",
+  'sync.stLocked': "保险库已锁定，同步已暂停。",
+  'sync.stNeedAuth': "由于尚未登录 Google，同步已暂停。",
+  'sync.lastAt': "最近同步：{time}",
+  'sync.lastNever': "尚未同步。",
+  'sync.conflicts': "有 {count} 个条目发生冲突：两个版本都已保留。请查看并删除不需要的那一个。",
+  'sync.now': "立即同步",
+  'sync.nowBusy': "正在同步…",
+  'sync.needAuthTitle': "需要重新登录 Google",
+  'sync.needAuthText': "登录已过期，同步已暂停。重新登录会跳转到 Google 并锁定保险库；解锁后同步将继续。",
+  'sync.reauth': "重新登录（将锁定保险库）",
+  'sync.joinTitle': "Drive 上已有另一台设备的保险库",
+  'sync.joinExplain': "Google Drive 上已有另一台设备的保险库。这台设备将切换到它。这里现有的条目会一次性导入。这台设备当前的主密码将无法再打开保险库（除非你在下方选择保留它）。这台设备上的指纹解锁将被关闭。",
+  'sync.joinAck': "我已有这台设备上保险库的最新备份",
+  'sync.joinChoice': "切换后使用哪个主密码？",
+  'sync.joinChoiceA': "使用 Drive 上保险库的主密码",
+  'sync.joinChoiceB': "保留这台设备的主密码",
+  'sync.joinHintA': "这台设备将使用 Drive 上保险库的主密码，这台设备当前的主密码将无法再打开保险库。以后想更改，可在设置中更改主密码。",
+  'sync.joinHintB': "你需要输入两个主密码。这台设备先用 Drive 上保险库的主密码加入，然后立即换成这台设备的主密码并上传。另一台设备在下次同步时会被要求输入新的主密码，输入之后才受新密码保护。",
+  'sync.joinRemoteLabel': "Drive 上保险库的主密码",
+  'sync.joinLocalLabel': "这台设备当前的主密码（将保留）",
+  'sync.joinSubmit': "将这台设备切换到同步的保险库",
+  'sync.joinBusy': "正在切换…",
+  'sync.joinErrWrongA': "Drive 上保险库的主密码不正确。未做任何更改。",
+  'sync.joinErrWrongB': "两个主密码中有一个不正确。未做任何更改。",
+  'sync.joinDoneTitle': "已切换到同步的保险库",
+  'sync.joinDoneText': "这台设备上的条目已导入，下次同步会上传它们。这台设备上的指纹解锁已关闭：请在密钥管理器中删除旧的“Vault V2”通行密钥，然后在设置中重新开启指纹。",
+  'sync.adoptTitle': "主密码已在另一台设备上更改",
+  'sync.adoptText': "另一台设备更改了同步保险库的主密码（或关闭了指纹）。请输入新的主密码，让这台设备跟上。在此之前，这台设备仍可用旧密码打开；如果你因为泄露而更改了密码，只有输入新密码后这台设备才受保护。",
+  'sync.adoptLabel': "新的主密码",
+  'sync.adoptSubmit': "使用新的主密码",
+  'sync.adoptBusy': "正在更新…",
+  'sync.adoptErrWrong': "新的主密码不正确。未做任何更改。",
+  'sync.adoptDone': "主密码已更新。这台设备上的指纹解锁（如有）已关闭，请在设置中重新开启。",
+  'sync.rollbackTitle': "Drive 上的副本比之前见过的更旧",
+  'sync.rollbackText': "Drive 上的文件比这台设备见过的版本更旧。可能有人恢复了旧副本，或 Google 账号被动过手脚。同步已停止，此设备上的数据完好无损。",
+  'sync.missingTitle': "Drive 上找不到保险库文件",
+  'sync.missingText': "Drive 上的同步文件已被删除或已不存在。同步已停止，此设备上的数据完好无损。",
+  'sync.overwrite': "用这台设备的副本覆盖 Drive",
+  'sync.overwriteTitle': "覆盖 Drive？",
+  'sync.overwriteText': "Drive 上的副本（如果还在）将被这台设备的副本替换。只存在于 Drive 上的更改将丢失。此操作无法撤销。",
+  'sync.overwriteYes': "覆盖 Drive",
+  'sync.overwriteNo': "保持原样",
+  'sync.overwriteBusy': "正在覆盖…",
+  'sync.overwriteDone': "已用这台设备的副本覆盖 Drive。",
+  'sync.discTitle': "断开连接",
+  'sync.discText': "停止同步并撤销此应用对 Google Drive 的访问权限。这台设备上的保险库仍可正常使用。",
+  'sync.discDelete': "同时删除 Drive 上的保险库文件及其旧版本",
+  'sync.discButton': "断开连接",
+  'sync.discConfirmTitle': "断开同步？",
+  'sync.discConfirmKeep': "这台设备将停止同步。Drive 上的文件会保留。",
+  'sync.discConfirmDelete': "这台设备将停止同步，Drive 上的保险库文件及其旧版本将被删除。其他设备将无法再同步。此操作无法撤销。",
+  'sync.discYes': "断开连接",
+  'sync.discNo': "取消",
+  'sync.discBusy': "正在断开连接…",
+  'sync.discDone': "已断开同步。",
+  'sync.discErr': "未能完全断开（Drive 上的文件可能尚未删除）。请重试。",
+  'sync.bannerOpen': "打开同步",
+  'sync.bannerNeedAuth': "请重新登录 Google 以继续同步。",
+  'sync.bannerNeedsMaster': "主密码已在另一台设备上更改。请输入新的主密码以继续同步。",
+  'sync.bannerJoin': "Drive 上有另一台设备的保险库。需要你确认才能加入。",
+  'sync.bannerRollback': "Drive 上的副本比之前见过的更旧。同步已停止。",
+  'sync.bannerMissing': "Drive 上找不到同步文件。同步已停止。",
+  'sync.afterOk': "已登录 Google。请解锁保险库以继续同步。",
+  'sync.afterDenied': "未授予 Google Drive 访问权限，因此无法开启同步。未做任何更改。",
+  'sync.afterNeedSignin': "需要重新登录 Google。请解锁保险库，然后前往设置中的 Google Drive 同步进行登录。",
+  'sync.afterError': "Google 登录未成功。未做任何更改。",
+  'sync.lockNeedsMaster': "主密码已在另一台设备上更改。解锁后，请前往设置中的 Google Drive 同步并输入新的主密码。",
+  'sync.signinNotConfigured': "此版本尚未配置 Google Drive 同步（还没有 Google 应用 ID）。未做任何更改。",
+  'sync.errMigrate': "此保险库需要先升级才能同步。请输入主密码并确认上面的步骤。",
+  'sync.errQuota': "Google Drive 已满。请释放一些空间后再同步。",
+  'sync.errForbidden': "Google 拒绝访问同步文件。请断开连接后重新登录。",
+  'sync.stQuota': "Google Drive 已满，无法完成同步。请释放空间；此设备上的数据完好无损。",
+  'sync.stForbidden': "Google 拒绝访问同步文件。请断开连接（见下方）后重新登录。",
+  'sync.overwriteChanged': "自你查看后 Drive 已发生变化，因此未覆盖任何内容。请查看最新状态。",
 };
 
 // ===== src/i18n/i18n.js =====
@@ -7442,10 +8863,619 @@ const signalCredentialRemoved = async (credId) => {
   return false;
 };
 
+// ===== src/ui/sync.js =====
+// Google Drive sync screens (phase 2 design, P4): the Settings row and page (turn on, status, join, new master, rollback,
+// disconnect), the attention banner of the open vault and the messages on the lock screen. The sync engine decides everything
+// about keys, merging and Drive; this file only asks for confirmations, passes the typed masters on and shows the result.
+// All text goes through textContent / i18n keys. The engine is reached only through `ctx.sync` / `ctx.syncOauth` (see src/syncwire.js).
+
+
+
+
+
+
+// Signing in leaves the page (the vault locks), so "I was in the middle of turning sync on" lives in sessionStorage:
+// after the unlock the Settings page opens again where the person left off. Not secret.
+const SY_INTENT_KEY = STORAGE_PREFIX + 'sync-intent';
+
+// Engine codes that need a person (the page and the banner of the open vault). Anything else is plain status.
+const SY_PANEL_BY_CODE = { JOIN_REQUIRED: 'join', NEEDS_MASTER: 'adopt', ROLLBACK: 'overwrite', REMOTE_MISSING: 'overwrite' };
+const SY_BANNER_KEY = {
+  NEED_AUTH: 'sync.bannerNeedAuth',
+  NEEDS_MASTER: 'sync.bannerNeedsMaster',
+  JOIN_REQUIRED: 'sync.bannerJoin',
+  ROLLBACK: 'sync.bannerRollback',
+  REMOTE_MISSING: 'sync.bannerMissing',
+};
+const SY_STATUS_KEY = {
+  OK: 'sync.stIdle',
+  UP_TO_DATE: 'sync.stIdle',
+  OFFLINE: 'sync.stOffline',
+  RACE_RETRIES: 'sync.stRace',
+  LOCKED: 'sync.stLocked',
+  NEED_AUTH: 'sync.stNeedAuth',
+  ERROR: 'sync.stError',
+  QUOTA: 'sync.stQuota',
+  FORBIDDEN: 'sync.stForbidden',
+};
+
+function syIntentSet() {
+  try { sessionStorage.setItem(SY_INTENT_KEY, '1'); } catch (e) { /* storage may be blocked: the person just opens the page again */ }
+}
+function syIntentClear() {
+  try { sessionStorage.removeItem(SY_INTENT_KEY); } catch (e) { /* see above */ }
+}
+
+/** True while a turn-on that was interrupted by the sign-in redirect waits to be continued (the shell then opens the sync page). */
+function syIntentPending() {
+  try { return sessionStorage.getItem(SY_INTENT_KEY) === '1'; } catch (e) { return false; }
+}
+
+/** The i18n key of the lock-screen message that follows a sign-in redirect, or null. `redirect` is oauth.consumeRedirect()'s result. */
+function syNoteFromRedirect(redirect) {
+  if (!redirect) return null;
+  if (redirect.status === 'TOKEN') return syIntentPending() ? 'sync.afterOk' : null; // a silent sign-in at start-up says nothing
+  if (redirect.status !== 'ERROR') return null;
+  if (redirect.code === 'ACCESS_DENIED') return 'sync.afterDenied';
+  if (redirect.code === 'INTERACTION_REQUIRED') return 'sync.afterNeedSignin';
+  return 'sync.afterError';
+}
+
+/**
+ * The engine status as the screens read it. Before the first run after an unlock the engine still says 'off' although sync is on
+ * for this vault: that is shown as "syncing", never as the turn-on screen.
+ */
+function syStatus(ctx) {
+  const st = ctx.sync.getStatus();
+  const on = typeof ctx.session.isSyncEnabled === 'function' && ctx.session.isSyncEnabled();
+  if (st.state === 'off' && on && ctx.session.getState() === 'DaMo') return { ...st, state: 'syncing', code: 'OK' };
+  return st;
+}
+
+/** Pushes the current key to Drive before a master change or a fingerprint-off rotates it (the engine then carries the new key itself). Never blocks the change. */
+const sySyncBeforeKeyChange = async (ctx) => {
+  if (!ctx.sync || typeof ctx.session.isSyncEnabled !== 'function' || !ctx.session.isSyncEnabled()) return;
+  await syCall(() => ctx.sync.syncNow());
+};
+
+/** Runs an engine call; an engine must not throw, but a surprise becomes {ok:false, code:'ERROR'} instead of a dead button. */
+async function syCall(fn) {
+  try {
+    const r = await fn();
+    return r && typeof r === 'object' ? r : { ok: false, code: 'ERROR' };
+  } catch (e) {
+    return { ok: false, code: 'ERROR' };
+  }
+}
+
+const syTime = (ms) => fmtDate(ms, { hour: '2-digit', minute: '2-digit' });
+
+function syErrKey(code) {
+  if (code === 'WRONG_PASSWORD') return 'sync.errWrong';
+  if (code === 'KDF_WEAK') return 'sync.errWeak';
+  if (code === 'KDF_OOM' || code === 'KDF_UNAVAILABLE') return 'sync.errKdf';
+  if (code === 'OFFLINE' || code === 'NETWORK') return 'sync.errOffline';
+  if (code === 'NEED_MIGRATE') return 'sync.errMigrate';
+  if (code === 'QUOTA') return 'sync.errQuota';
+  if (code === 'FORBIDDEN') return 'sync.errForbidden';
+  if (code === 'ROLLBACK') return 'sync.rollbackText';
+  if (code === 'NEED_AUTH' || code === 'AUTH') return 'sync.errAuth';
+  return 'sync.errGeneric';
+}
+
+/** Shows an engine failure in a banner. `wrongKey` replaces the wrong-master text (the join and new-master screens have their own). */
+function syShowFailure(banner, r, wrongKey) {
+  if (r.code === 'WAIT') {
+    banner.show('sync.errWait', { seconds: { $n: Math.ceil((r.waitMs || 0) / 1000) } });
+    return;
+  }
+  const code = r.code === 'ERROR' && (r.detail === 'QUOTA' || r.detail === 'FORBIDDEN') ? r.detail : r.code;
+  const key = code === 'WRONG_PASSWORD' && wrongKey ? wrongKey : syErrKey(code);
+  const known = key !== 'sync.errGeneric';
+  banner.show(key, undefined, known ? undefined : code);
+}
+
+/** An inline confirmation box (role alertdialog) for something that cannot be undone. */
+function syConfirmBox(opts) {
+  const no = uiEl('button', { type: 'button', cls: 'btn', on: { click: opts.onNo } }, uiEl('span', { k: opts.noKey }));
+  const yesLabel = uiEl('span', { k: opts.yesKey });
+  const yes = uiEl('button', { type: 'button', cls: 'btn btn--danger-solid', on: { click: opts.onYes } }, uiIcon(opts.icon), yesLabel);
+  const text = uiEl('p', { k: opts.textKey });
+  const root = uiEl(
+    'div',
+    { cls: 'card card--danger', role: 'alertdialog', ka: { 'aria-label': opts.titleKey }, hidden: true },
+    uiEl('h3', { cls: 'card-title', k: opts.titleKey }),
+    text,
+    uiEl('div', { cls: 'btn-row' }, no, yes),
+  );
+  wgTrapConfirm(root, () => { if (!no.disabled) no.click(); });
+  return { root, yes, yesLabel, no, text };
+}
+
+/* ------------------------------------------------------------------ Settings row */
+
+/** The "Google Drive sync" row of Settings, or null when this build has no sync. Repainted whenever Settings is redrawn. */
+function sySettingsRow(app, openPage) {
+  const engine = app.ctx.sync;
+  if (!engine) return null;
+  const sub = uiEl('span', { cls: 'row-sub' });
+  const st = syStatus(app.ctx);
+  if (st.state === 'off') uiSetText(sub, 'sync.rowOff');
+  else if (st.state === 'syncing') uiSetText(sub, 'sync.rowSyncing');
+  else if (st.state === 'attention' || Object.hasOwn(SY_PANEL_BY_CODE, st.code) || st.code === 'NEED_AUTH') uiSetText(sub, 'sync.rowAttention');
+  else if (st.state === 'error') uiSetText(sub, 'sync.rowError');
+  else if (st.lastSyncAt) uiSetText(sub, 'sync.rowAt', { time: { $d: st.lastSyncAt } });
+  else uiSetText(sub, 'sync.rowOn');
+  const button = uiEl('button', { type: 'button', cls: 'row', on: { click: () => openPage() } }, uiIcon('refresh'), uiEl('span', { cls: 'row-main' }, uiEl('span', { cls: 'row-title', k: 'sync.rowTitle' }), sub), uiIcon('chevr', 'ic-end'));
+  return uiEl('li', null, button);
+}
+
+/* ------------------------------------------------------------------ banner of the open vault */
+
+/** A banner above the open vault when sync needs a person; null when this build has no sync. */
+function syShellBanner(app) {
+  const engine = app.ctx.sync;
+  if (!engine) return null;
+  const banner = wgBanner({ kind: 'warn', icon: 'alert', role: 'status', flat: true, hidden: true, actions: true });
+  banner.actions.appendChild(wgButton({ key: 'sync.bannerOpen', icon: 'refresh', on: { click: () => app.openSettings('sync') } }).root);
+  function paint() {
+    const key = SY_BANNER_KEY[engine.getStatus().code];
+    if (key) banner.show(key);
+    else banner.hide();
+  }
+  const off = engine.onStatus(paint);
+  paint();
+  return { root: uiEl('div', { cls: 'notices' }, banner.root), destroy() { if (typeof off === 'function') off(); } };
+}
+
+/* ------------------------------------------------------------------ lock screen */
+
+/** The sync messages of the lock screen: what came back from the Google redirect, and a master changed on another device. */
+function syLockBanners(ctx) {
+  const note = wgBanner({ kind: 'info', icon: 'info', role: 'status', hidden: true });
+  const needsMaster = wgBanner({ kind: 'warn', icon: 'alert', role: 'status', textKey: 'sync.lockNeedsMaster', hidden: true });
+  const root = uiEl('div', { cls: 'stack' }, note.root, needsMaster.root);
+  return {
+    root,
+    refresh() {
+      if (ctx.syncNote) {
+        note.show(ctx.syncNote);
+        note.root.className = 'banner banner--box ' + (ctx.syncNote === 'sync.afterOk' ? 'banner--ok' : 'banner--warn');
+      } else {
+        note.hide();
+      }
+      needsMaster.root.hidden = !(ctx.sync && ctx.sync.getStatus().code === 'NEEDS_MASTER');
+      root.hidden = note.root.hidden && needsMaster.root.hidden;
+    },
+  };
+}
+
+/* ------------------------------------------------------------------ Settings page */
+
+function syView(app) {
+  const ctx = app.ctx;
+  const engine = ctx.sync;
+  const oauth = ctx.syncOauth;
+  let alive = true;
+  let busy = false;
+  let step = 'off'; // while the engine is off: 'off' (explanation), 'signin' (about to leave for Google), 'setup' (confirmation)
+  let joinChoice = 'A';
+  let overwriteAsk = false;
+  let discAsk = false;
+  let paintedPanel = '';
+  let rollbackSeen = false; // join or adopt answered ROLLBACK: the screen turns into the rollback warning, never a master prompt
+  const signedIn = () => Boolean(oauth && oauth.tokenStatus().signedIn);
+
+  // ---- always there
+  const done = wgBanner({ kind: 'ok', icon: 'check', withTitle: true, hidden: true });
+  const intro = uiEl('p', { cls: 'lead', k: 'sync.lead' });
+  const sees = uiEl(
+    'section',
+    { cls: 'card' },
+    uiEl('h2', { cls: 'card-title', k: 'sync.seesTitle' }),
+    uiEl('p', { k: 'sync.seesYes' }),
+    uiEl('p', { k: 'sync.seesNo' }),
+    uiEl('p', { cls: 'hint', k: 'sync.seesRisk' }),
+  );
+
+  // ---- off: explanation and the button that starts the turn-on
+  const enable = wgButton({ key: 'sync.enable', icon: 'refresh', cls: 'btn--primary', on: { click: () => start() } });
+  const offBox = uiEl('div', { cls: 'btn-row' }, enable.root);
+
+  // ---- signin: leaving the page locks the vault
+  const signinNote = wgBanner({ kind: 'warn', icon: 'lock', titleKey: 'sync.signinTitle', textKey: 'sync.signinText' });
+  const signinFail = wgBanner({ kind: 'danger', icon: 'alert', role: 'alert', hidden: true });
+  const signinGo = wgButton({ key: 'sync.signinButton', icon: 'lock', cls: 'btn--primary', on: { click: () => signIn() } });
+  const signinCancel = wgButton({ key: 'sync.cancel', on: { click: () => { step = 'off'; paint(); uiFocus(enable.root); } } });
+  const signinBox = uiEl('div', { cls: 'stack' }, signinNote.root, signinFail.root, uiEl('div', { cls: 'btn-row' }, signinGo.root, signinCancel.root));
+
+  // ---- setup: the confirmation of every irreversible step
+  const setupWarn = wgBanner({ kind: 'warn', icon: 'alert', titleKey: 'sync.setupTitle', textKey: 'sync.setupLead' });
+  const stepConvert = uiEl('p', { k: 'sync.stepConvert' });
+  const stepList = uiEl('div', { cls: 'stack' }, stepConvert, uiEl('p', { k: 'sync.stepSchema' }), uiEl('p', { k: 'sync.stepUpload' }), uiEl('p', { cls: 'hint', k: 'sync.stepDup' }));
+  const setupBackup = uiEl('div', { cls: 'btn-row' }, wgButton({ key: 'sync.backupNow', icon: 'download', on: { click: () => app.openSettings('backupOut') } }).root);
+  const setupAck = wgCheck('sync.backupAck', () => recheck());
+  const prune = wgCheck('sync.pruneLabel');
+  const setupMaster = wgSecretField({ name: 'syncmaster', labelKey: 'sync.masterLabel', hintKey: 'sync.masterHint' });
+  const setupFail = wgBanner({ kind: 'danger', icon: 'alert', role: 'alert', hidden: true });
+  const setupSubmit = wgButton({ key: 'sync.setupSubmit', icon: 'upload', cls: 'btn--primary', type: 'submit', disabled: true });
+  const setupCancel = wgButton({ key: 'sync.cancel', on: { click: () => { if (!busy) { step = 'off'; paint(); uiFocus(enable.root); } } } });
+  const setupForm = uiEl(
+    'form',
+    { cls: 'stack', novalidate: true, autocomplete: 'off' },
+    setupWarn.root, stepList, setupBackup, setupAck.root, prune.root, setupMaster.root, setupFail.root,
+    uiEl('div', { cls: 'btn-row' }, setupSubmit.root, setupCancel.root),
+  );
+
+  // ---- status: idle / syncing / attention / error
+  const statusText = uiEl('p', { role: 'status' });
+  const lastLine = uiEl('p', { cls: 'hint' });
+  const conflicts = wgBanner({ kind: 'warn', icon: 'alert', hidden: true });
+  const needAuth = wgBanner({ kind: 'warn', icon: 'lock', titleKey: 'sync.needAuthTitle', textKey: 'sync.needAuthText', actions: true, hidden: true });
+  const reauth = wgButton({ key: 'sync.reauth', icon: 'lock', cls: 'btn--primary', on: { click: () => signIn() } });
+  needAuth.actions.appendChild(reauth.root);
+  const authFail = wgBanner({ kind: 'danger', icon: 'alert', role: 'alert', hidden: true });
+  const syncNow = wgButton({ key: 'sync.now', icon: 'refresh', on: { click: () => runSyncNow() } });
+  const statusBox = uiEl(
+    'section',
+    { cls: 'card' },
+    uiEl('h2', { cls: 'card-title', k: 'sync.statusTitle' }),
+    statusText, lastLine, conflicts.root, needAuth.root, authFail.root,
+    uiEl('div', { cls: 'btn-row' }, syncNow.root),
+  );
+
+  // ---- join: this device switches to the vault that is already on Drive (design section 1, in this order)
+  const joinWarn = wgBanner({ kind: 'warn', icon: 'alert', titleKey: 'sync.joinTitle', textKey: 'sync.joinExplain' });
+  const joinBackup = uiEl('div', { cls: 'btn-row' }, wgButton({ key: 'sync.backupNow', icon: 'download', on: { click: () => app.openSettings('backupOut') } }).root);
+  const joinAck = wgCheck('sync.joinAck', () => recheck());
+  const choiceA = uiEl('button', { type: 'button', on: { click: () => pickChoice('A') } }, uiEl('span', { k: 'sync.joinChoiceA' }));
+  const choiceB = uiEl('button', { type: 'button', on: { click: () => pickChoice('B') } }, uiEl('span', { k: 'sync.joinChoiceB' }));
+  const choiceHint = uiEl('p', { cls: 'hint' });
+  const joinRemote = wgSecretField({ name: 'joinremote', labelKey: 'sync.joinRemoteLabel' });
+  const joinLocal = wgSecretField({ name: 'joinlocal', labelKey: 'sync.joinLocalLabel' });
+  const joinFail = wgBanner({ kind: 'danger', icon: 'alert', role: 'alert', hidden: true });
+  const joinSubmit = wgButton({ key: 'sync.joinSubmit', icon: 'check', cls: 'btn--danger-solid', type: 'submit', disabled: true });
+  const joinForm = uiEl(
+    'form',
+    { cls: 'stack', novalidate: true, autocomplete: 'off' },
+    joinWarn.root, joinBackup, joinAck.root,
+    uiEl('p', { cls: 'card-title', k: 'sync.joinChoice' }),
+    uiEl('div', { cls: 'seg-group', role: 'group', ka: { 'aria-label': 'sync.joinChoice' } }, choiceA, choiceB),
+    choiceHint, joinRemote.root, joinLocal.root, joinFail.root,
+    uiEl('div', { cls: 'btn-row' }, joinSubmit.root),
+  );
+
+  // ---- adopt: the master was changed on another device
+  const adoptWarn = wgBanner({ kind: 'warn', icon: 'key', titleKey: 'sync.adoptTitle', textKey: 'sync.adoptText' });
+  const adoptMaster = wgSecretField({ name: 'adoptmaster', labelKey: 'sync.adoptLabel' });
+  const adoptFail = wgBanner({ kind: 'danger', icon: 'alert', role: 'alert', hidden: true });
+  const adoptSubmit = wgButton({ key: 'sync.adoptSubmit', icon: 'key', cls: 'btn--primary', type: 'submit', disabled: true });
+  const adoptForm = uiEl('form', { cls: 'stack', novalidate: true, autocomplete: 'off' }, adoptWarn.root, adoptMaster.root, adoptFail.root, uiEl('div', { cls: 'btn-row' }, adoptSubmit.root));
+
+  // ---- overwrite: rollback or a missing file on Drive
+  const ovWarn = wgBanner({ kind: 'danger', icon: 'alert', role: 'alert', withTitle: true });
+  const ovFail = wgBanner({ kind: 'danger', icon: 'alert', role: 'alert', hidden: true });
+  const ovButton = wgButton({ key: 'sync.overwrite', icon: 'upload', cls: 'btn--danger', on: { click: () => { overwriteAsk = true; paint(); queueMicrotask(() => uiFocus(ovConfirm.no)); } } });
+  const ovConfirm = syConfirmBox({
+    titleKey: 'sync.overwriteTitle', textKey: 'sync.overwriteText', yesKey: 'sync.overwriteYes', noKey: 'sync.overwriteNo', icon: 'upload',
+    onNo: () => { overwriteAsk = false; paint(); uiFocus(ovButton.root); },
+    onYes: () => runOverwrite(),
+  });
+  const ovBox = uiEl('div', { cls: 'stack' }, ovWarn.root, ovFail.root, uiEl('div', { cls: 'btn-row' }, ovButton.root), ovConfirm.root);
+
+  // ---- disconnect
+  const discDelete = wgCheck('sync.discDelete');
+  const discFail = wgBanner({ kind: 'danger', icon: 'alert', role: 'alert', hidden: true });
+  const discButton = wgButton({ key: 'sync.discButton', icon: 'x', cls: 'btn--danger', on: { click: () => askDisconnect() } });
+  const discConfirm = syConfirmBox({
+    titleKey: 'sync.discConfirmTitle', textKey: 'sync.discConfirmKeep', yesKey: 'sync.discYes', noKey: 'sync.discNo', icon: 'trash',
+    onNo: () => { discAsk = false; paint(); uiFocus(discButton.root); },
+    onYes: () => runDisconnect(),
+  });
+  const discBox = uiEl(
+    'section',
+    { cls: 'card' },
+    uiEl('h2', { cls: 'card-title', k: 'sync.discTitle' }),
+    uiEl('p', { cls: 'hint', k: 'sync.discText' }),
+    discDelete.root, discFail.root,
+    uiEl('div', { cls: 'btn-row' }, discButton.root),
+    discConfirm.root,
+  );
+
+  const panels = { off: offBox, signin: signinBox, setup: setupForm, status: statusBox, join: joinForm, adopt: adoptForm, overwrite: ovBox };
+  const root = uiEl('div', { cls: 'pane-inner' }, done.root, intro, offBox, signinBox, setupForm, statusBox, joinForm, adoptForm, ovBox, sees, discBox);
+
+  function currentPanel(st) {
+    if (rollbackSeen) return 'overwrite';
+    const byCode = SY_PANEL_BY_CODE[st.code];
+    if (byCode) return byCode;
+    if (st.state !== 'off') return 'status';
+    if (step === 'setup' && !signedIn()) step = 'signin';
+    return step;
+  }
+
+  function pickChoice(next) {
+    joinChoice = next;
+    joinFail.hide();
+    paint();
+    uiFocus(joinChoice === 'B' ? joinLocal.input : joinRemote.input);
+  }
+
+  function recheck() {
+    if (!alive) return;
+    setupSubmit.root.disabled = busy || !setupAck.input.checked || setupMaster.input.value.length === 0;
+    setupAck.input.disabled = busy;
+    prune.input.disabled = busy;
+    setupMaster.setDisabled(busy);
+    uiSetText(setupSubmit.label, busy ? 'sync.setupBusy' : 'sync.setupSubmit');
+    const needLocal = joinChoice === 'B';
+    joinSubmit.root.disabled = busy || !joinAck.input.checked || joinRemote.input.value.length === 0 || (needLocal && joinLocal.input.value.length === 0);
+    joinAck.input.disabled = busy;
+    joinRemote.setDisabled(busy);
+    joinLocal.setDisabled(busy);
+    uiSetText(joinSubmit.label, busy ? 'sync.joinBusy' : 'sync.joinSubmit');
+    adoptSubmit.root.disabled = busy || adoptMaster.input.value.length === 0;
+    adoptMaster.setDisabled(busy);
+    uiSetText(adoptSubmit.label, busy ? 'sync.adoptBusy' : 'sync.adoptSubmit');
+    signinGo.root.disabled = busy;
+    signinCancel.root.disabled = busy;
+    reauth.root.disabled = busy;
+    discButton.root.disabled = busy;
+    discDelete.input.disabled = busy;
+    ovButton.root.disabled = busy;
+    ovConfirm.yes.disabled = busy;
+    ovConfirm.no.disabled = busy;
+    discConfirm.yes.disabled = busy;
+    discConfirm.no.disabled = busy;
+    const st = syStatus(ctx);
+    syncNow.root.disabled = busy || st.state === 'syncing' || st.code === 'NEED_AUTH';
+    uiSetText(syncNow.label, st.state === 'syncing' ? 'sync.nowBusy' : 'sync.now');
+  }
+
+  function paintStatus(st) {
+    if (st.state === 'syncing') uiSetText(statusText, 'sync.stSyncing');
+    else if (st.code === 'ERROR' && st.detail === 'QUOTA') uiSetText(statusText, 'sync.stQuota');
+    else if (st.code === 'ERROR' && st.detail === 'FORBIDDEN') uiSetText(statusText, 'sync.stForbidden');
+    else uiSetText(statusText, SY_STATUS_KEY[st.code] || 'sync.stError');
+    if (st.lastSyncAt) uiSetText(lastLine, 'sync.lastAt', { time: syTime(st.lastSyncAt) });
+    else uiSetText(lastLine, 'sync.lastNever');
+    if (st.conflicts > 0) conflicts.show('sync.conflicts', { count: { $n: st.conflicts } });
+    else conflicts.hide();
+    needAuth.root.hidden = st.code !== 'NEED_AUTH';
+  }
+
+  function paint() {
+    if (!alive) return;
+    let st = syStatus(ctx);
+    if (rollbackSeen && st.code === 'OK') rollbackSeen = false;
+    if (rollbackSeen) st = { ...st, code: 'ROLLBACK' };
+    const panel = currentPanel(st);
+    for (const name of Object.keys(panels)) panels[name].hidden = name !== panel;
+    intro.hidden = !(panel === 'off' || panel === 'signin' || panel === 'setup');
+    sees.hidden = !(panel === 'off' || panel === 'signin' || panel === 'setup' || panel === 'status');
+    discBox.hidden = st.state === 'off' && panel !== 'join' && panel !== 'adopt' && panel !== 'overwrite';
+    if (panel !== paintedPanel) {
+      paintedPanel = panel;
+      if (panel === 'setup') {
+        const sec = app.session.getSecurity();
+        stepConvert.hidden = !(sec && sec.version === 1);
+      }
+    }
+    if (panel === 'status') paintStatus(st);
+    if (panel === 'overwrite') {
+      uiSetText(ovWarn.title, st.code === 'ROLLBACK' ? 'sync.rollbackTitle' : 'sync.missingTitle');
+      ovWarn.show(st.code === 'ROLLBACK' ? 'sync.rollbackText' : 'sync.missingText');
+    }
+    // join screen: the two choices
+    choiceA.setAttribute('aria-pressed', joinChoice === 'A' ? 'true' : 'false');
+    choiceB.setAttribute('aria-pressed', joinChoice === 'B' ? 'true' : 'false');
+    uiSetText(choiceHint, joinChoice === 'A' ? 'sync.joinHintA' : 'sync.joinHintB');
+    joinLocal.root.hidden = joinChoice !== 'B';
+    ovButton.root.hidden = overwriteAsk;
+    ovConfirm.root.hidden = !overwriteAsk;
+    discButton.root.hidden = discAsk;
+    discConfirm.root.hidden = !discAsk;
+    uiSetText(discConfirm.text, discDelete.input.checked ? 'sync.discConfirmDelete' : 'sync.discConfirmKeep');
+    recheck();
+  }
+
+  // ---- actions
+  function start() {
+    if (busy) return;
+    step = signedIn() ? 'setup' : 'signin';
+    paint();
+    uiFocus(step === 'setup' ? setupMaster.input : signinGo.root);
+  }
+
+  /** Goes to Google in this same window. The page is left, so the vault locks; the intent flag brings the person back here. */
+  async function signIn() {
+    if (busy || !oauth) return;
+    busy = true;
+    signinFail.hide();
+    authFail.hide();
+    uiSetText(signinGo.label, 'sync.signinBusy');
+    recheck();
+    syIntentSet();
+    const r = await syCall(() => oauth.beginSignIn({ silent: false }));
+    if (!alive || r.ok) return; // on success the page is on its way to Google
+    syIntentClear();
+    busy = false;
+    uiSetText(signinGo.label, 'sync.signinButton');
+    const failBanner = step === 'signin' ? signinFail : authFail;
+    if (r.code === 'NOT_CONFIGURED') failBanner.show('sync.signinNotConfigured');
+    else failBanner.show('sync.signinFail', undefined, r.code);
+    recheck();
+  }
+
+  async function runSyncNow() {
+    if (busy) return;
+    await syCall(() => engine.syncNow());
+    if (alive) paint();
+  }
+
+  setupForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    recheck();
+    if (setupSubmit.root.disabled) return;
+    const value = setupMaster.input.value;
+    setupMaster.clear(); // the master leaves the page the moment it is submitted
+    setupFail.hide();
+    done.hide();
+    busy = true;
+    recheck();
+    const r = await syCall(() => engine.setupFirst({ master: value, migrate: true, pruneRevisions: prune.input.checked }));
+    busy = false;
+    if (!alive) return;
+    if (r.ok) {
+      step = 'off';
+      setupAck.input.checked = false;
+      app.flash('sync.enabledFlash');
+    } else if (r.code === 'JOIN_REQUIRED' || r.code === 'NEEDS_MASTER' || r.code === 'ROLLBACK') {
+      step = 'off'; // the engine now reports it and its own screen takes over
+      if (r.code === 'ROLLBACK') rollbackSeen = true;
+    } else {
+      if (r.code === 'NEED_AUTH') step = 'signin';
+      syShowFailure(setupFail, r);
+    }
+    paint();
+    if (!r.ok && r.code !== 'JOIN_REQUIRED' && r.code !== 'NEEDS_MASTER' && r.code !== 'ROLLBACK') uiFocus(setupMaster.input);
+  });
+
+  joinForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    recheck();
+    if (joinSubmit.root.disabled) return;
+    const keep = joinChoice === 'B';
+    const remote = joinRemote.input.value;
+    const local = joinLocal.input.value;
+    joinRemote.clear();
+    joinLocal.clear();
+    joinFail.hide();
+    busy = true;
+    recheck();
+    const r = await syCall(() => (keep ? engine.join(remote, { keepMaster: local }) : engine.join(remote)));
+    busy = false;
+    if (!alive) return;
+    if (r.ok) {
+      for (const id of r.removedCredIds || []) signalCredentialRemoved(id); // best effort; the page still tells the person to delete it
+      joinAck.input.checked = false;
+      uiSetText(done.title, 'sync.joinDoneTitle');
+      done.show('sync.joinDoneText');
+      uiFocus(done.root);
+    } else if (r.code === 'ROLLBACK') {
+      rollbackSeen = true;
+    } else {
+      syShowFailure(joinFail, r, keep ? 'sync.joinErrWrongB' : 'sync.joinErrWrongA');
+      uiFocus(joinRemote.input);
+    }
+    paint();
+  });
+
+  adoptForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    recheck();
+    if (adoptSubmit.root.disabled) return;
+    const value = adoptMaster.input.value;
+    adoptMaster.clear();
+    adoptFail.hide();
+    busy = true;
+    recheck();
+    const r = await syCall(() => engine.adopt(value));
+    busy = false;
+    if (!alive) return;
+    if (r.ok) {
+      app.flash('sync.adoptDone');
+    } else if (r.code === 'ROLLBACK') {
+      rollbackSeen = true;
+    } else {
+      syShowFailure(adoptFail, r, 'sync.adoptErrWrong');
+      uiFocus(adoptMaster.input);
+    }
+    paint();
+  });
+
+  async function runOverwrite() {
+    if (busy) return;
+    busy = true;
+    ovFail.hide();
+    uiSetText(ovConfirm.yesLabel, 'sync.overwriteBusy');
+    recheck();
+    const r = await syCall(() => engine.overwriteRemote());
+    busy = false;
+    if (!alive) return;
+    uiSetText(ovConfirm.yesLabel, 'sync.overwriteYes');
+    overwriteAsk = false;
+    if (r.ok) {
+      app.flash('sync.overwriteDone');
+    } else if (r.code === 'NEEDS_MASTER' || r.code === 'CHANGED' || r.code === 'RACE_RETRIES') {
+      ovFail.show('sync.overwriteChanged'); // Drive changed since the person looked: nothing was overwritten; read the new state
+      await syCall(() => engine.syncNow());
+    } else {
+      syShowFailure(ovFail, r);
+    }
+    paint();
+  }
+
+  function askDisconnect() {
+    if (busy) return;
+    discAsk = true;
+    discFail.hide();
+    paint();
+    queueMicrotask(() => uiFocus(discConfirm.no));
+  }
+
+  async function runDisconnect() {
+    if (busy) return;
+    busy = true;
+    discFail.hide();
+    uiSetText(discConfirm.yesLabel, 'sync.discBusy');
+    recheck();
+    const r = await syCall(() => engine.disconnect({ deleteRemote: discDelete.input.checked }));
+    busy = false;
+    if (!alive) return;
+    uiSetText(discConfirm.yesLabel, 'sync.discYes');
+    discAsk = false;
+    if (r.ok) {
+      discDelete.input.checked = false;
+      step = 'off';
+      app.flash('sync.discDone');
+    } else {
+      discFail.show('sync.discErr', undefined, r.code);
+    }
+    paint();
+  }
+
+  setupMaster.input.addEventListener('input', recheck);
+  joinRemote.input.addEventListener('input', recheck);
+  joinLocal.input.addEventListener('input', recheck);
+  adoptMaster.input.addEventListener('input', recheck);
+  discDelete.input.addEventListener('change', paint);
+
+  // Picks up a turn-on that the sign-in redirect interrupted: signed in now means the confirmation screen is next.
+  if (syIntentPending()) {
+    syIntentClear();
+    if (signedIn() && engine.getStatus().state === 'off') step = 'setup';
+  }
+  const offStatus = engine.onStatus(() => { if (alive) paint(); });
+  uiOnLang(() => { if (alive && !statusBox.hidden) paintStatus(engine.getStatus()); });
+  paint();
+  return {
+    root,
+    titleKey: 'sync.title',
+    focus() {},
+    refresh() { paint(); },
+    destroy() {
+      alive = false;
+      if (typeof offStatus === 'function') offStatus();
+    },
+  };
+}
+
 // ===== src/ui/biometric.js =====
 // Fingerprint unlock screens (phase 2 design, P2): the Settings row and its page (turn on, turn off), and the button on the
 // lock screen. The session decides everything about keys and rules; this file only runs the passkey ceremony and shows the
 // result. All text goes through textContent / i18n keys. The ceremony for unlocking runs while the vault is still locked.
+
 
 
 
@@ -7664,6 +9694,7 @@ function bioView(app) {
     done.hide();
     disable.root.disabled = true;
     uiSetText(disable.label, 'bio.disabling');
+    await sySyncBeforeKeyChange(app.ctx);
     const r = await session.disablePrf(value);
     busy = false;
     uiSetText(disable.label, 'bio.disable');
@@ -7901,6 +9932,7 @@ function bioLockControl(ctx) {
 
 
 
+
 const GT_MIN_CHARS = 12; // plan 5f: master bar
 const GT_MIN_BITS = 60;
 const GT_MAX_CHARS = 1024; // same limit the crypto layer enforces after NFC
@@ -8075,6 +10107,7 @@ function gtLockView(ctx) {
   const forgot = uiEl('button', { type: 'button', cls: 'link-btn', k: 'lock.forgot', on: { click: () => ctx.go('forgot') } });
   const form = uiEl('form', { cls: 'stack', novalidate: true, autocomplete: 'off' }, master.root, submit.root);
   const bio = bioLockControl(ctx); // the fingerprint button; shown only when the session allows it
+  const syncMsg = syLockBanners(ctx); // after a Google redirect; a master changed on another device
   // A file chosen before the lock (or while locked) waits here for up to 5 minutes (plan 5b).
   const pending = wgBanner({ kind: 'info', icon: 'file', withTitle: true, textKey: 'pending.text', hidden: true, actions: true });
   pending.actions.appendChild(wgButton({ key: 'pending.drop', on: { click: () => ctx.transfer.clearPendingFile() } }).root);
@@ -8112,6 +10145,7 @@ function gtLockView(ctx) {
       if (timerId !== null) { clearInterval(timerId); timerId = null; }
     }
     rollbackBanner.root.hidden = !session.getStatus().rollback;
+    syncMsg.refresh();
     countdown.hidden = !waiting;
     waitHint.hidden = !waiting;
     master.setDisabled(busy || waiting);
@@ -8138,7 +10172,7 @@ function gtLockView(ctx) {
     if (!submit.root.disabled) uiFocus(master.input);
   });
 
-  const root = gtGate(lang.root, title, pending.root, rollbackBanner.root, err.root, waitBanner.root, countdown, waitHint, bio.root, form, uiEl('div', { cls: 'btn-row' }, forgot));
+  const root = gtGate(lang.root, title, pending.root, rollbackBanner.root, syncMsg.root, err.root, waitBanner.root, countdown, waitHint, bio.root, form, uiEl('div', { cls: 'btn-row' }, forgot));
   paint();
   paintPending();
   return gtView(root, {
@@ -8297,6 +10331,7 @@ function monogramClass(title) {
 // Backup and sharing screens (plan 5b, 5f, 5g): export, import, share, change master (the four sub pages of Settings),
 // and the restore page of the start screens. Files and the state that outlives a lock (a chosen file, a prepared share
 // file, an export waiting for "saved") live in ctx.transfer; nothing here touches the vault key (the session does).
+
 
 
 
@@ -8781,6 +10816,7 @@ function xfMasterView(app) {
     fail.hide();
     busy = true;
     recheck();
+    await sySyncBeforeKeyChange(app.ctx);
     const r = await app.session.changeMaster(oldValue, newValue);
     busy = false;
     if (r.ok) {
@@ -11145,6 +13181,7 @@ function abCard(ctx) {
 
 
 
+
 const SH_TABS = ['list', 'gen', 'health', 'settings'];
 const SH_THEMES = [['light', 'sun', 'theme.light'], ['dark', 'moon', 'theme.dark']];
 const SH_LANGS = [['vi', 'lang.vi'], ['en', 'lang.en'], ['zh-CN', 'lang.zh']];
@@ -11286,8 +13323,15 @@ function shSettingsPane(ctx, app) {
     share: () => xfShareView(app),
     changeMaster: () => xfMasterView(app),
     biometric: () => bioView(app),
+    sync: () => syView(app),
     delete: () => gtDeleteView(ctx, { embedded: true, onCancel: () => show(null), onBackup: () => show('backupOut') }),
   };
+
+  /** The "Google Drive sync" card; null (nothing drawn) when this build has no sync. */
+  function syncCard() {
+    const row = sySettingsRow(app, () => show('sync'));
+    return row ? uiEl('section', { cls: 'card' }, uiEl('h2', { cls: 'card-title', k: 'sync.rowTitle' }), uiEl('ul', null, row)) : null;
+  }
 
   function menu() {
     const model = app.model();
@@ -11314,6 +13358,7 @@ function shSettingsPane(ctx, app) {
         uiEl('ul', null, shLink('key', 'settings.changeMaster', uiEl('span', { cls: 'row-sub', k: 'settings.changeMasterSub' }), () => show('changeMaster')), bioSettingsRow(app, () => show('biometric'))),
         uiEl('p', { cls: 'hint', k: 'settings.autoLock' }),
       ),
+      syncCard(),
       uiEl(
         'section',
         { cls: 'card' },
@@ -11370,6 +13415,7 @@ function shSettingsPane(ctx, app) {
 /** Builds the frame for an open vault. */
 function shShellView(ctx) {
   const session = ctx.session;
+  const syncBanner = ctx.sync ? syShellBanner({ ctx, openSettings: (page) => app.openSettings(page) }) : null;
   const auditor = createAuditor();
   const ui = { query: '', filter: { kind: 'all', id: null }, limit: LS_PAGE, selectedId: null, mode: 'none', tab: 'list', redirect: null };
   let alive = true;
@@ -11482,7 +13528,7 @@ function shShellView(ctx) {
       notices.flash('form.saved');
       detail.focusHeading();
     },
-    /** Opens Settings (null) or one of its sub pages: categories, backupOut, backupIn, share, changeMaster, biometric, delete. */
+    /** Opens Settings (null) or one of its sub pages: categories, backupOut, backupIn, share, changeMaster, biometric, sync, delete. */
     openSettings(next) {
       if (!app.canLeaveForm()) return;
       settings.show(next);
@@ -11760,6 +13806,8 @@ function shShellView(ctx) {
   else if (tr.getPendingFile() && tr.getPendingFile().purpose === 'import') initialPage = 'backupIn';
   if (initialPage) app.openSettings(initialPage);
   bioShellOpened(() => app.openSettings('biometric')); // the result of an enrol that ran on the lock screen
+  if (ctx.sync && syIntentPending()) app.openSettings('sync'); // a turn-on that the Google sign-in interrupted carries on here
+  const offSyncStatus = ctx.sync ? ctx.sync.onStatus(() => { if (alive) settings.refresh(); }) : null;
   updateReminder();
 
   // After an unlock: items that have been in the trash for more than 30 days are removed, in one commit.
@@ -11776,6 +13824,7 @@ function shShellView(ctx) {
 
   const root = document.createDocumentFragment();
   root.appendChild(notices.root);
+  if (syncBanner) root.appendChild(syncBanner.root);
   root.appendChild(shell);
   root.appendChild(tabbar);
   return {
@@ -11788,6 +13837,8 @@ function shShellView(ctx) {
       if (settings.current() === 'backupOut') ctx.transfer.markExportAsk(); // a lock came while "saved?" was on screen
       alive = false;
       bioShellClosed();
+      if (syncBanner) syncBanner.destroy();
+      if (typeof offSyncStatus === 'function') offSyncStatus();
       list.destroy();
       offTransfer();
       settings.destroy();
@@ -11804,6 +13855,7 @@ function shShellView(ctx) {
 // App controller: maps the session state to a screen, applies language and theme, locks the vault when
 // the page is hidden, and feeds user activity to the idle timer. The screens never touch the session
 // state themselves; they only call the functions in `ctx`.
+
 
 
 
@@ -11841,7 +13893,8 @@ function apGroup(state) {
 
 /**
  * @param {{root: HTMLElement, openSession: () => object, deleteVaultData: () => Promise<void>, languages: readonly string[],
- *   now: () => number, randomId: () => string}} env
+ *   now: () => number, randomId: () => string, sync?: object | null, redirect?: object}} env
+ *   sync: the wiring of src/syncwire.js (or null: no sync in this build); redirect: what oauth.consumeRedirect() returned at start-up
  */
 function startApp(env) {
   const prefs = loadPrefs();
@@ -11950,6 +14003,9 @@ function startApp(env) {
 
   const ctx = {
     session: null,
+    sync: null, // the sync engine of the current session (null when this build has none)
+    syncOauth: env.sync ? env.sync.oauth : null,
+    syncNote: env.sync ? syNoteFromRedirect(env.redirect) : null, // i18n key of the lock-screen message after a Google redirect
     version: APP_VERSION,
     clipboard,
     transfer,
@@ -11985,7 +14041,10 @@ function startApp(env) {
       } catch (e) {
         failure = { ok: false, code: e && typeof e.code === 'string' ? e.code : 'IO' };
       }
-      if (!failure) rewritePrefs({ lang: getLang(), theme }); // deleteVaultData removed every prefixed key
+      if (!failure) {
+        rewritePrefs({ lang: getLang(), theme }); // deleteVaultData removed every prefixed key
+        if (ctx.syncOauth) ctx.syncOauth.forget(); // the vault is gone: the Google token goes with it (the file on Drive is not touched)
+      }
       // The old store connection is closed either way. After BLOCKED the delete may still run, so no new session is opened
       // on that database; otherwise continue with a fresh session on a new connection.
       if (failure && failure.code === 'BLOCKED') {
@@ -12016,6 +14075,7 @@ function startApp(env) {
       route = 'main';
       lastGroup = group;
     }
+    if (st.state === 'DaMo') ctx.syncNote = null; // the message after a redirect is for the lock screen only
     const key = keyFor(st);
     if (key !== viewKey) mount(key, st);
     else view.update(st);
@@ -12024,8 +14084,11 @@ function startApp(env) {
   /** Switches to a (new) session and boots it. quiet: no loading screen in between. */
   function attach(next, quiet) {
     if (unsubscribe) unsubscribe();
+    if (ctx.sync) ctx.sync.stop();
     session = next;
     ctx.session = next;
+    ctx.sync = env.sync ? env.sync.makeEngine(next) : null;
+    if (ctx.sync) ctx.sync.start(); // the engine follows the session itself: it syncs only while the vault is open
     unsubscribe = next.onChange((e) => { if (e.type === 'state') render(); });
     if (!quiet) render();
     return next.boot();
@@ -12056,15 +14119,1044 @@ function startApp(env) {
   pwa = pwStart({ onUpdate: updates.showUpdate, onFailed: updates.showFailed });
 }
 
+// ===== src/google.js =====
+// Google endpoints for Drive sync (P4). Kept apart from config.js so the one-time migration page never bundles these hosts.
+// tools/build.mjs --google-origin swaps every origin below (and the sign-in origin in src/oauth.js) for a local fake server in test builds.
+const GOOGLE_API_ORIGIN = 'https://www.googleapis.com';
+const GOOGLE_TOKEN_ORIGIN = 'https://oauth2.googleapis.com';
+// The one scope: this app's hidden appDataFolder only.
+const GOOGLE_DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.appdata';
+
+// ===== src/oauth.js =====
+// Google OAuth 2.0 implicit flow with a full-page redirect (P4 design, section 2). No GIS script, no popup.
+// The access token lives only in a closure (never in storage, never logged). Nothing here throws and nothing returns display text.
+// The sign-in page URL is the only place in the product that names the Google sign-in host (verify-build enforces it).
+
+
+
+
+const OAUTH_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
+const OAUTH_STATE_KEY = STORAGE_PREFIX + 'oauth';
+const OAUTH_SILENT_KEY = STORAGE_PREFIX + 'oauth-silent';
+const OAUTH_PLACEHOLDER_PREFIX = '000000000000-';
+const OAUTH_MAX_EXPIRES_S = 3600;
+const OAUTH_SKEW_MS = 5000;
+const OAUTH_INTERACTION_ERRORS = ['interaction_required', 'login_required', 'account_selection_required', 'consent_required'];
+
+function oauthBase64Url(bytes) {
+  return toBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function oauthParse(text) {
+  const out = new Map();
+  for (const part of String(text || '').split('&')) {
+    if (!part) continue;
+    const i = part.indexOf('=');
+    try {
+      const k = decodeURIComponent((i < 0 ? part : part.slice(0, i)).replace(/\+/g, ' '));
+      const v = i < 0 ? '' : decodeURIComponent(part.slice(i + 1).replace(/\+/g, ' '));
+      if (!out.has(k)) out.set(k, v);
+    } catch (e) {
+      // A malformed escape makes the whole response untrusted (the key is still recorded so the response is recognised as ours).
+      out.set(i < 0 ? part : part.slice(0, i), '');
+      out.set('__malformed', '1');
+    }
+  }
+  return out;
+}
+
+/**
+ * @param {{location?: any, history?: any, sessionStorage?: any, fetch?: Function, now?: () => number, random?: (n: number) => Uint8Array,
+ *   clientId?: string, authUrl?: string, tokenOrigin?: string, scope?: string}} [deps] every dependency has a browser default
+ */
+function createOAuth(deps = {}) {
+  const clientId = deps.clientId ?? GOOGLE_CLIENT_ID;
+  const authUrl = deps.authUrl ?? OAUTH_AUTH_URL;
+  const tokenOrigin = deps.tokenOrigin ?? GOOGLE_TOKEN_ORIGIN;
+  const scope = deps.scope ?? GOOGLE_DRIVE_SCOPE;
+  const now = deps.now ?? (() => Date.now());
+  const random = deps.random ?? randomBytes;
+  const loc = () => deps.location ?? globalThis.location;
+  const hist = () => deps.history ?? globalThis.history;
+  const ses = () => deps.sessionStorage ?? globalThis.sessionStorage;
+  const net = (url, init) => (deps.fetch ?? globalThis.fetch.bind(globalThis))(url, init);
+
+  let token = null;
+  let expiresAt = 0;
+
+  const safe = (fn, fallback) => { try { return fn(); } catch (e) { return fallback; } };
+  const takeState = () => safe(() => { const s = ses().getItem(OAUTH_STATE_KEY); ses().removeItem(OAUTH_STATE_KEY); return s; }, null);
+  const live = () => token !== null && now() < expiresAt - OAUTH_SKEW_MS;
+  const configured = () => !(clientId.startsWith(OAUTH_PLACEHOLDER_PREFIX) && !/^http:/.test(authUrl));
+
+  async function tokeninfo(access) {
+    let res;
+    try {
+      res = await net(tokenOrigin + '/tokeninfo', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'access_token=' + encodeURIComponent(access),
+        credentials: 'omit',
+        referrerPolicy: 'no-referrer',
+      });
+    } catch (e) {
+      return { ok: false, code: 'BAD_RESPONSE' };
+    }
+    if (!res.ok) return { ok: false, code: 'BAD_RESPONSE' };
+    let info;
+    try { info = await res.json(); } catch (e) { return { ok: false, code: 'BAD_RESPONSE' }; }
+    if (!info || typeof info !== 'object') return { ok: false, code: 'BAD_RESPONSE' };
+    if (info.aud !== clientId || (info.azp !== undefined && info.azp !== clientId)) return { ok: false, code: 'AUDIENCE' };
+    if (info.scope !== scope) return { ok: false, code: 'BAD_RESPONSE' };
+    return { ok: true };
+  }
+
+  /** Reads the sign-in result from the URL fragment (or an error in the query), strips it, validates it. */
+  async function consumeRedirect() {
+    const l = loc();
+    const hash = String((l && l.hash) || '');
+    let params = oauthParse(hash.startsWith('#') ? hash.slice(1) : hash);
+    if (!params.has('access_token') && !params.has('error')) {
+      const q = oauthParse(String((l && l.search) || '').replace(/^\?/, ''));
+      if (!q.has('error') || !q.has('state')) return { status: 'NONE' };
+      params = q;
+    }
+    // Remove the secret from the address bar and history before anything else happens.
+    safe(() => hist().replaceState(null, '', '/'));
+    const expected = takeState();
+    const got = params.get('state');
+    if (!expected || !got || got !== expected || params.has('__malformed')) return { status: 'ERROR', code: 'STATE_MISMATCH' };
+
+    if (params.has('error')) {
+      const e = params.get('error');
+      if (e === 'access_denied') return { status: 'ERROR', code: 'ACCESS_DENIED' };
+      if (OAUTH_INTERACTION_ERRORS.includes(e)) return { status: 'ERROR', code: 'INTERACTION_REQUIRED' };
+      return { status: 'ERROR', code: 'BAD_RESPONSE' };
+    }
+    const access = params.get('access_token');
+    const expiresIn = Number(params.get('expires_in'));
+    if (!access || params.get('token_type') !== 'Bearer' || params.get('scope') !== scope
+      || !Number.isInteger(expiresIn) || expiresIn < 1 || expiresIn > OAUTH_MAX_EXPIRES_S) return { status: 'ERROR', code: 'BAD_RESPONSE' };
+    const info = await tokeninfo(access);
+    if (!info.ok) return { status: 'ERROR', code: info.code };
+    token = access;
+    expiresAt = now() + expiresIn * 1000;
+    safe(() => ses().removeItem(OAUTH_SILENT_KEY));
+    return { status: 'TOKEN' };
+  }
+
+  /** Navigates the same window to the Google sign-in page. With silent, prompt=none (no UI; fails with interaction_required). */
+  function beginSignIn({ silent = false } = {}) {
+    if (!configured()) return { ok: false, code: 'NOT_CONFIGURED' };
+    try {
+      const l = loc();
+      const state = oauthBase64Url(random(32));
+      ses().setItem(OAUTH_STATE_KEY, state);
+      if (silent) ses().setItem(OAUTH_SILENT_KEY, '1');
+      else ses().removeItem(OAUTH_SILENT_KEY);
+      const q = new URLSearchParams({
+        client_id: clientId,
+        redirect_uri: l.origin + '/',
+        response_type: 'token',
+        scope,
+        state,
+        include_granted_scopes: 'false',
+      });
+      if (silent) q.set('prompt', 'none');
+      l.assign(authUrl + '?' + q.toString());
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, code: 'ERROR' };
+    }
+  }
+
+  /** Cold-start rule: sync was on, we are online, no token yet, and this tab session has not tried a silent sign-in. */
+  function shouldSilentSignIn({ syncEnabled, online } = {}) {
+    if (syncEnabled !== true || online !== true || live() || !configured()) return false;
+    return safe(() => ses().getItem(OAUTH_SILENT_KEY), '1') === null;
+  }
+
+  function getToken() {
+    if (token !== null && !live()) { token = null; expiresAt = 0; }
+    return token;
+  }
+
+  function tokenStatus() {
+    return { signedIn: getToken() !== null, expiresAt: token === null ? 0 : expiresAt };
+  }
+
+  function forget() {
+    token = null;
+    expiresAt = 0;
+    safe(() => { ses().removeItem(OAUTH_STATE_KEY); ses().removeItem(OAUTH_SILENT_KEY); });
+  }
+
+  /** Tells Google to void the token (token in the body, never in the URL), then forgets it either way. */
+  async function revoke() {
+    const t = token;
+    forget();
+    if (t === null) return { ok: true };
+    try {
+      const res = await net(tokenOrigin + '/revoke', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'token=' + encodeURIComponent(t),
+        credentials: 'omit',
+        referrerPolicy: 'no-referrer',
+      });
+      return res.ok ? { ok: true } : { ok: false, code: 'BAD_RESPONSE' };
+    } catch (e) {
+      return { ok: false, code: 'NETWORK' };
+    }
+  }
+
+  return { consumeRedirect, beginSignIn, shouldSilentSignIn, getToken, tokenStatus, revoke, forget };
+}
+
+// Default instance bound to the page globals, created on first use (so importing this module touches nothing).
+let oauthDefault = null;
+function oauthInstance() {
+  if (oauthDefault === null) oauthDefault = createOAuth();
+  return oauthDefault;
+}
+
+function consumeRedirect() { return oauthInstance().consumeRedirect(); }
+function beginSignIn(opts) { return oauthInstance().beginSignIn(opts); }
+function shouldSilentSignIn(opts) { return oauthInstance().shouldSilentSignIn(opts); }
+function getToken() { return oauthInstance().getToken(); }
+function tokenStatus() { return oauthInstance().tokenStatus(); }
+function revoke() { return oauthInstance().revoke(); }
+function forget() { return oauthInstance().forget(); }
+
+// ===== src/drive.js =====
+// Google Drive v3 client for the hidden appDataFolder (P4 design, section 2). Raw REST over fetch, no SDK.
+// Every method resolves to {ok:true, ...} or {ok:false, code} and never throws. No display strings.
+// Codes: AUTH | NOT_FOUND | RATE (retryAfterMs) | NETWORK | SERVER | TOO_LARGE | BAD_RESPONSE.
+// Drive v3 has no compare-and-swap: meta.headRevisionId is the "something changed" marker; meta.version is informational.
+
+
+
+
+const DRIVE_META_FIELDS = 'id,version,headRevisionId,size,createdTime';
+const DRIVE_DEFAULT_RETRY_MS = 2000;
+const DRIVE_MAX_RETRY_MS = 10 * 60 * 1000;
+const DRIVE_MAX_PAGES = 20;
+const DRIVE_MAX_JSON_BYTES = 1024 * 1024;
+const DRIVE_QUOTA_REASONS = ['storageQuotaExceeded', 'quotaExceeded'];
+const DRIVE_RATE_REASONS = ['rateLimitExceeded', 'userRateLimitExceeded', 'dailyLimitExceeded', 'sharingRateLimitExceeded'];
+
+/** Parses a Retry-After header (delta seconds or an HTTP date) into milliseconds. */
+function driveRetryAfterMs(value, nowMs) {
+  if (value == null || value === '') return DRIVE_DEFAULT_RETRY_MS;
+  const s = String(value).trim();
+  let ms = /^\d+$/.test(s) ? Number(s) * 1000 : Date.parse(s) - nowMs;
+  if (!Number.isFinite(ms)) ms = DRIVE_DEFAULT_RETRY_MS;
+  return Math.min(Math.max(ms, 0), DRIVE_MAX_RETRY_MS);
+}
+
+/** Drive returns version and size as strings; the contract wants numbers. */
+function driveMeta(raw) {
+  if (!raw || typeof raw !== 'object' || typeof raw.id !== 'string' || raw.id === '' || typeof raw.headRevisionId !== 'string' || raw.headRevisionId === '') return null;
+  const version = Number(raw.version);
+  const size = raw.size === undefined ? 0 : Number(raw.size);
+  if (!Number.isFinite(version) || !Number.isFinite(size) || size < 0) return null;
+  return { id: raw.id, version, headRevisionId: raw.headRevisionId, size, createdTime: typeof raw.createdTime === 'string' ? raw.createdTime : '' };
+}
+
+const driveIdOk = (id) => typeof id === 'string' && id !== '' && id.length <= 200;
+
+/**
+ * @param {{getToken: () => (string|null), fetch?: Function, apiOrigin?: string, now?: () => number}} deps
+ */
+function createDrive({ getToken, fetch: fetchFn, apiOrigin = GOOGLE_API_ORIGIN, now = () => Date.now() }) {
+  const net = (url, init) => (fetchFn ?? globalThis.fetch.bind(globalThis))(url, init);
+  const files = apiOrigin + '/drive/v3/files';
+  const uploads = apiOrigin + '/upload/drive/v3/files';
+
+  /** One authenticated request. Resolves to {ok:true, res} or an error result; the body is not read here. */
+  async function call(url, init = {}) {
+    const token = getToken();
+    if (!token) return { ok: false, code: 'AUTH' };
+    let res;
+    try {
+      res = await net(url, {
+        ...init,
+        headers: { ...(init.headers || {}), Authorization: 'Bearer ' + token },
+        credentials: 'omit',
+        referrerPolicy: 'no-referrer',
+      });
+    } catch (e) {
+      return { ok: false, code: 'NETWORK' };
+    }
+    if (res.ok) return { ok: true, res };
+    return failure(res);
+  }
+
+  async function failure(res) {
+    const status = res.status;
+    if (status === 429) return { ok: false, code: 'RATE', retryAfterMs: driveRetryAfterMs(res.headers && res.headers.get('Retry-After'), now()) };
+    if (status === 401) return { ok: false, code: 'AUTH' };
+    if (status === 403) {
+      let reason = '';
+      try {
+        const body = await jsonOf(res);
+        reason = String((body && body.error && body.error.errors && body.error.errors[0] && body.error.errors[0].reason) || '');
+      } catch (e) {
+        reason = '';
+      }
+      if (DRIVE_RATE_REASONS.includes(reason)) return { ok: false, code: 'RATE', retryAfterMs: driveRetryAfterMs(res.headers && res.headers.get('Retry-After'), now()) };
+      if (DRIVE_QUOTA_REASONS.includes(reason)) return { ok: false, code: 'QUOTA' };
+      return { ok: false, code: 'FORBIDDEN' };
+    }
+    if (status === 404) return { ok: false, code: 'NOT_FOUND' };
+    if (status === 413) return { ok: false, code: 'TOO_LARGE' };
+    if (status >= 500) return { ok: false, code: 'SERVER' };
+    return { ok: false, code: 'BAD_RESPONSE' };
+  }
+
+  /** Reads a body with a hard byte cap (the running total is checked per chunk; the reader is cancelled when it is exceeded). */
+  async function readCapped(res, limit) {
+    if (!res.body || typeof res.body.getReader !== 'function') {
+      const buf = await res.arrayBuffer(); // no stream available (not a browser fetch): measure after the fact
+      return buf.byteLength > limit ? { ok: false, code: 'TOO_LARGE' } : { ok: true, bytes: new Uint8Array(buf) };
+    }
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > limit) {
+          try { await reader.cancel(); } catch (e) { /* already closed */ }
+          return { ok: false, code: 'TOO_LARGE' };
+        }
+        chunks.push(value);
+      }
+    } catch (e) {
+      return { ok: false, code: 'NETWORK' };
+    }
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+    return { ok: true, bytes: out };
+  }
+
+  /** JSON bodies are small: capped at 1 MiB. Resolves to undefined when unreadable, oversized or not JSON. */
+  async function jsonOf(res) {
+    try {
+      if (!res.body || typeof res.body.getReader !== 'function') return await res.json();
+      const r = await readCapped(res, DRIVE_MAX_JSON_BYTES);
+      return r.ok ? JSON.parse(new TextDecoder().decode(r.bytes)) : undefined;
+    } catch (e) {
+      return undefined;
+    }
+  }
+
+  async function metaResult(r) {
+    if (!r.ok) return r;
+    const meta = driveMeta(await jsonOf(r.res));
+    return meta ? { ok: true, meta } : { ok: false, code: 'BAD_RESPONSE' };
+  }
+
+  const bytesOk = (b) => b instanceof Uint8Array;
+
+  /** Lists this app's vault files, oldest first (createdTime). More than one means two devices created it at once. */
+  async function list() {
+    const q = new URLSearchParams({
+      spaces: 'appDataFolder',
+      q: `name='${SYNC_FILE_NAME}' and trashed=false`,
+      orderBy: 'createdTime',
+      fields: `files(${DRIVE_META_FIELDS})`,
+    });
+    const r = await call(files + '?' + q.toString());
+    if (!r.ok) return r;
+    const body = await jsonOf(r.res);
+    if (!body || !Array.isArray(body.files)) return { ok: false, code: 'BAD_RESPONSE' };
+    const out = [];
+    for (const f of body.files) {
+      const m = driveMeta(f);
+      if (!m) return { ok: false, code: 'BAD_RESPONSE' };
+      out.push(m);
+    }
+    return { ok: true, files: out };
+  }
+
+  async function getMeta(id) {
+    if (!driveIdOk(id)) return { ok: false, code: 'NOT_FOUND' };
+    return metaResult(await call(`${files}/${encodeURIComponent(id)}?fields=${encodeURIComponent(DRIVE_META_FIELDS)}`));
+  }
+
+  async function download(id) {
+    if (!driveIdOk(id)) return { ok: false, code: 'NOT_FOUND' };
+    const r = await call(`${files}/${encodeURIComponent(id)}?alt=media`);
+    if (!r.ok) return r;
+    const declared = Number(r.res.headers && r.res.headers.get('Content-Length'));
+    if (Number.isFinite(declared) && declared > MAX_FILE_BYTES) return { ok: false, code: 'TOO_LARGE' };
+    // A missing or false Content-Length proves nothing: the body itself is stream-capped.
+    try { return await readCapped(r.res, MAX_FILE_BYTES); } catch (e) { return { ok: false, code: 'NETWORK' }; }
+  }
+
+  async function create(bytes) {
+    if (!bytesOk(bytes)) return { ok: false, code: 'BAD_RESPONSE' };
+    if (bytes.length > MAX_FILE_BYTES) return { ok: false, code: 'TOO_LARGE' };
+    const boundary = 'vault' + Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
+    const metadata = JSON.stringify({ name: SYNC_FILE_NAME, parents: ['appDataFolder'], mimeType: 'application/octet-stream' });
+    const body = new Blob([
+      `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadata}\r\n`,
+      `--${boundary}\r\nContent-Type: application/octet-stream\r\n\r\n`,
+      bytes,
+      `\r\n--${boundary}--`,
+    ]);
+    return metaResult(await call(`${uploads}?uploadType=multipart&fields=id,version,headRevisionId`, {
+      method: 'POST',
+      headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
+      body,
+    }));
+  }
+
+  async function update(id, bytes) {
+    if (!driveIdOk(id)) return { ok: false, code: 'NOT_FOUND' };
+    if (!bytesOk(bytes)) return { ok: false, code: 'BAD_RESPONSE' };
+    if (bytes.length > MAX_FILE_BYTES) return { ok: false, code: 'TOO_LARGE' };
+    return metaResult(await call(`${uploads}/${encodeURIComponent(id)}?uploadType=media&fields=id,version,headRevisionId`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: bytes,
+    }));
+  }
+
+  async function remove(id) {
+    if (!driveIdOk(id)) return { ok: false, code: 'NOT_FOUND' };
+    const r = await call(`${files}/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    return r.ok ? { ok: true } : r;
+  }
+
+  /** Deletes every revision of the file except keepRevId (used after a key rotation so old-key ciphertext does not linger). */
+  async function pruneRevisions(id, keepRevId) {
+    if (!driveIdOk(id)) return { ok: false, code: 'NOT_FOUND' };
+    if (typeof keepRevId !== 'string' || keepRevId === '') return { ok: false, code: 'BAD_RESPONSE' };
+    const ids = [];
+    let pageToken = '';
+    for (let page = 0; page < DRIVE_MAX_PAGES; page += 1) {
+      const q = new URLSearchParams({ fields: 'nextPageToken,revisions(id)', pageSize: '200' });
+      if (pageToken) q.set('pageToken', pageToken);
+      const r = await call(`${files}/${encodeURIComponent(id)}/revisions?${q.toString()}`);
+      if (!r.ok) return r;
+      const body = await jsonOf(r.res);
+      if (!body || !Array.isArray(body.revisions)) return { ok: false, code: 'BAD_RESPONSE' };
+      for (const rev of body.revisions) {
+        if (!rev || typeof rev.id !== 'string' || rev.id === '') return { ok: false, code: 'BAD_RESPONSE' };
+        if (rev.id !== keepRevId) ids.push(rev.id);
+      }
+      pageToken = typeof body.nextPageToken === 'string' ? body.nextPageToken : '';
+      if (!pageToken) break;
+    }
+    let deleted = 0;
+    for (const rid of ids) {
+      const d = await call(`${files}/${encodeURIComponent(id)}/revisions/${encodeURIComponent(rid)}`, { method: 'DELETE' });
+      if (!d.ok) {
+        if (d.code === 'NOT_FOUND') continue; // already gone
+        return d;
+      }
+      deleted += 1;
+    }
+    return { ok: true, deleted };
+  }
+
+  return { list, getMeta, download, create, update, remove, pruneRevisions };
+}
+
+// ===== src/syncengine.js =====
+// Drive sync engine (P4 design, sections 1-3). Talks to the session (data layer) and to a drive object (src/drive.js contract); owns no keys.
+// Every method resolves to {ok:true, ...} or {ok:false, code, ...}; nothing throws and nothing returns display text.
+// Codes: OK | UP_TO_DATE | OFFLINE | NEED_AUTH | NEED_SETUP | JOIN_REQUIRED | NEEDS_MASTER | ROLLBACK | REMOTE_MISSING | RACE_RETRIES | LOCKED | ERROR
+// plus KDF_WEAK (this device's PASSWORD slot is PBKDF2: the first upload is refused) and NEED_MIGRATE (setupFirst without a master to migrate with).
+// Safety rules kept here: the base of a three-way merge is used only when proven to be an ancestor of the remote (see chooseBase in
+// sync.js), a remote revision below the highest one seen is refused, one tab syncs at a time, nothing runs while the vault is locked.
+
+
+
+const SYNC_DEBOUNCE_MS = 5000; // after a successful local commit
+const SYNC_INTERVAL_MS = 5 * 60 * 1000; // while unlocked
+const SYNC_MAX_ROUNDS = 3;
+const SYNC_LOCK_NAME = 'vault-sync';
+const SYNC_EPOCH_KEY = STORAGE_PREFIX + 'sync-epoch';
+const SYNC_ARGON2ID = 2;
+
+const SY_ATTENTION = ['NEED_AUTH', 'NEED_SETUP', 'JOIN_REQUIRED', 'NEEDS_MASTER', 'ROLLBACK', 'REMOTE_MISSING'];
+const SY_ERROR = ['RACE_RETRIES', 'ERROR', 'QUOTA', 'FORBIDDEN', 'KDF_WEAK'];
+
+/** Same-process fallback when navigator.locks does not exist (tests in Node). */
+function syLocalLocks() {
+  const held = new Set();
+  return {
+    async request(name, opts, cb) {
+      if (held.has(name)) return opts && opts.ifAvailable ? cb(null) : undefined;
+      held.add(name);
+      try {
+        return await cb({ name });
+      } finally {
+        held.delete(name);
+      }
+    },
+  };
+}
+
+const syCanonical = (files) => files.slice().sort((a, b) => (a.createdTime < b.createdTime ? -1 : a.createdTime > b.createdTime ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0))[0];
+
+/**
+ * @param {{session: object, drive: object, oauth: object, now?: () => number, randomId: () => string, locks?: object,
+ *   storage?: object, timers?: object, online?: () => boolean, pruneRevisions?: boolean, conflictSuffix?: string}} deps
+ */
+function createSyncEngine(deps) {
+  const { session, drive, oauth, randomId } = deps;
+  const now = deps.now || (() => Date.now());
+  const locks = deps.locks || (globalThis.navigator && globalThis.navigator.locks) || syLocalLocks();
+  const timers = deps.timers || { setTimeout: (f, ms) => globalThis.setTimeout(f, ms), clearTimeout: (t) => globalThis.clearTimeout(t), setInterval: (f, ms) => globalThis.setInterval(f, ms), clearInterval: (t) => globalThis.clearInterval(t) };
+  const online = deps.online || (() => !(globalThis.navigator && globalThis.navigator.onLine === false));
+  const suffix = deps.conflictSuffix === undefined ? DEFAULT_CONFLICT_SUFFIX : deps.conflictSuffix;
+  let prune = deps.pruneRevisions !== false;
+  const storage = deps.storage !== undefined ? deps.storage : (() => { try { return globalThis.localStorage; } catch { return null; } })();
+
+  let fileId = null; // the canonical vault.sync file of this run
+  let cache = null; // {head, model, rev, epoch, vaultId}: what the remote held when we last read or wrote it
+  let lastHead = null;
+  let status = { state: 'off', code: 'NEED_SETUP', lastSyncAt: 0, conflicts: 0 };
+  const listeners = new Set();
+  let seen = null; // what the last ROLLBACK / REMOTE_MISSING status showed: {head} (head revision, null = no file). overwriteRemote works only against exactly this.
+  let started = false;
+  let running = null;
+  let debounce = null;
+  let interval = null;
+  let unsub = null;
+  let onlineHandler = null;
+
+  const emitStatus = () => {
+    for (const cb of [...listeners]) { try { cb({ ...status }); } catch { /* a listener must not break the engine */ } }
+  };
+  function setStatus(code, extra = {}) {
+    const state = code === 'OK' || code === 'UP_TO_DATE' || code === 'OFFLINE' || code === 'LOCKED' ? 'idle'
+      : SY_ATTENTION.includes(code) ? 'attention' : SY_ERROR.includes(code) ? 'error' : 'idle';
+    status = { ...status, state, code, detail: extra.detail, info: extra.info, ...(extra.lastSyncAt ? { lastSyncAt: extra.lastSyncAt } : {}), ...(extra.conflicts ? { conflicts: status.conflicts + extra.conflicts } : {}) };
+    emitStatus();
+  }
+  const fin = (code, extra = {}) => {
+    setStatus(code, extra);
+    return { ok: code === 'OK' || code === 'UP_TO_DATE', code, ...extra };
+  };
+
+  const sealFail = (r) => (r.code === 'KDF_WEAK' ? fin('KDF_WEAK') : fin('LOCKED'));
+
+  /** drive failure -> engine result */
+  function driveFail(r) {
+    if (r.code === 'AUTH') return fin('NEED_AUTH');
+    if (r.code === 'NETWORK') return fin('OFFLINE');
+    if (r.code === 'QUOTA' || r.code === 'FORBIDDEN') return fin(r.code); // not a sign-in problem: an error the person must read
+    return fin('ERROR', { detail: r.code, retryAfterMs: r.retryAfterMs });
+  }
+
+  /* ---- the epoch of the last remote we synced with: tells "I rotated the key" apart from "someone else did" */
+  // Also the head revision of that remote: a push after a local key rotation is allowed only over the exact file we last saw.
+  const readSynced = (vaultId) => {
+    try {
+      const v = JSON.parse(storage.getItem(SYNC_EPOCH_KEY));
+      return v && v.vaultId === vaultId && typeof v.epoch === 'string' ? { epoch: v.epoch, head: typeof v.head === 'string' ? v.head : null } : null;
+    } catch { return null; }
+  };
+  const noteSyncedEpoch = (vaultId, epoch, head) => {
+    try { storage.setItem(SYNC_EPOCH_KEY, JSON.stringify({ vaultId, epoch, head: head || null })); } catch { /* advisory */ }
+  };
+
+  const snapshot = () => {
+    const s = session.getState() === 'DaMo' ? session.syncSnapshot() : { ok: false };
+    return s.ok ? s : null;
+  };
+
+  async function listCanonical() {
+    const l = await drive.list();
+    if (!l.ok) return l;
+    if (l.files.length === 0) return { ok: true, meta: null, files: [] };
+    return { ok: true, meta: syCanonical(l.files), files: l.files };
+  }
+
+  async function findFile() {
+    if (fileId) {
+      const r = await drive.getMeta(fileId);
+      if (r.ok) return r;
+      if (r.code !== 'NOT_FOUND') return r;
+      fileId = null;
+      cache = null;
+    }
+    const l = await listCanonical();
+    if (!l.ok) return l;
+    if (!l.meta) return { ok: false, code: 'EMPTY' };
+    fileId = l.meta.id;
+    return { ok: true, meta: l.meta };
+  }
+
+  function remember(meta, model, rev, snap) {
+    lastHead = meta.headRevisionId;
+    cache = { head: meta.headRevisionId, model, rev, epoch: snap.keyEpoch, vaultId: snap.vaultId };
+    noteSyncedEpoch(snap.vaultId, snap.keyEpoch, meta.headRevisionId);
+  }
+
+  /** Uploads the local model over a remote whose key epoch we cannot read (we rotated the key). */
+  async function pushRotation(snap, meta, info) {
+    const newRev = Math.max(snap.maxSeen, info.rev) + 1;
+    const uploaded = { ...snap.model, sync: { remoteRev: newRev, baseHash: null } };
+    const sealed = await session.sealRemote(uploaded, newRev);
+    if (!sealed.ok) return sealFail(sealed);
+    const pre = await drive.getMeta(meta.id); // Drive has no compare-and-swap: look right before writing
+    if (!pre.ok) return driveFail(pre);
+    if (pre.meta.headRevisionId !== meta.headRevisionId) { cache = null; return null; }
+    const up = await drive.update(meta.id, sealed.bytes);
+    if (!up.ok) return driveFail(up);
+    const chk = await drive.getMeta(meta.id);
+    if (!chk.ok) return driveFail(chk);
+    if (chk.meta.headRevisionId !== up.meta.headRevisionId) { cache = null; return null; } // raced: read again
+    if (prune) await drive.pruneRevisions(meta.id, up.meta.headRevisionId); // old-key ciphertext must not linger
+    const w = await session.applySyncResult({ base: uploaded, remoteRev: newRev });
+    if (!w.ok) return fin('LOCKED');
+    remember(up.meta, uploaded, newRev, snap);
+    return fin('OK', { lastSyncAt: now(), rotated: true });
+  }
+
+  /** One sync run: at most SYNC_MAX_ROUNDS rounds. Caller holds the tab lock. */
+  async function runSync() {
+    if (session.getState() !== 'DaMo') return fin('LOCKED');
+    if (!session.isSyncEnabled()) { status = { ...status, state: 'off', code: 'NEED_SETUP' }; emitStatus(); return { ok: true, code: 'NEED_SETUP', off: true }; }
+    if (!oauth.getToken()) return fin('NEED_AUTH');
+    if (!online()) return fin('OFFLINE');
+    status = { ...status, state: 'syncing' };
+    emitStatus();
+    for (let round = 0; round < SYNC_MAX_ROUNDS; round += 1) {
+      const snap = snapshot();
+      if (!snap) return fin('LOCKED');
+      if (snap.version !== 2 || snap.model.schema !== 2) return fin('NEED_SETUP');
+      if (snap.pwKdfId !== SYNC_ARGON2ID) return fin('KDF_WEAK'); // never upload a PBKDF2 slot
+      const f = await findFile();
+      if (!f.ok) {
+        if (f.code === 'EMPTY') { if (snap.maxSeen > 0) { seen = { head: null }; return fin('REMOTE_MISSING'); } return fin('NEED_SETUP'); }
+        return driveFail(f);
+      }
+      const meta = f.meta;
+      let remote;
+      let fromCache = false;
+      if (cache && cache.head === meta.headRevisionId && cache.epoch === snap.keyEpoch && cache.vaultId === snap.vaultId) {
+        remote = cache;
+        fromCache = true;
+      } else {
+        const d = await drive.download(meta.id);
+        if (!d.ok) return driveFail(d);
+        const o = await session.openRemote(d.bytes);
+        if (!o.ok) {
+          if (o.code === 'OTHER_VAULT') return fin('JOIN_REQUIRED', { info: o.info });
+          if (o.code === 'NEEDS_MASTER' || (o.code === 'ROLLBACK' && o.info && o.info.vaultId === snap.vaultId)) {
+            const synced = readSynced(snap.vaultId);
+            // We replaced the key since the last sync and Drive still holds exactly the file we saw: push our copy.
+            if (synced !== null && synced.epoch === o.info.keyEpoch && synced.head === meta.headRevisionId && synced.epoch !== snap.keyEpoch) {
+              const pr = await pushRotation(snap, meta, o.info);
+              if (pr === null) continue;
+              return pr;
+            }
+            if (o.code === 'ROLLBACK') { seen = { head: meta.headRevisionId }; return fin('ROLLBACK', { info: o.info }); }
+            return fin('NEEDS_MASTER', { info: o.info, detail: synced !== null && synced.epoch !== snap.keyEpoch ? 'LOCAL_ROTATED' : undefined });
+          }
+          if (o.code === 'ROLLBACK') { seen = { head: meta.headRevisionId }; return fin('ROLLBACK', { info: o.info }); }
+          if (o.code === 'NOT_OPEN') return fin('LOCKED');
+          if (o.code === 'NOT_ENABLED') return fin('NEED_SETUP');
+          if (o.code === 'CORRUPT') seen = { head: meta.headRevisionId };
+          return fin('ERROR', { detail: o.code });
+        }
+        remote = { head: meta.headRevisionId, model: o.model, rev: o.rev, epoch: snap.keyEpoch, vaultId: snap.vaultId };
+      }
+      if (!fromCache && remote.rev < snap.maxSeen) { seen = { head: meta.headRevisionId }; return fin('ROLLBACK', { remoteRev: remote.rev, maxSeen: snap.maxSeen }); }
+      const sameRevOtherRevision = !fromCache && remote.rev === snap.maxSeen && lastHead !== null && meta.headRevisionId !== lastHead;
+
+      const bm = await session.getSyncBase();
+      if (!bm.ok) return fin('LOCKED');
+      const base = sameRevOtherRevision ? null : await chooseBase({ remote: remote.model, base: bm.model });
+      const res = mergeThreeWay(base, snap.model, remote.model, now(), { idGen: randomId, conflictSuffix: suffix });
+      const hL = await hashModel(snap.model);
+      const hM = await hashModel(res.merged);
+      const hR = await hashModel(remote.model);
+      const baseHash = base ? await hashModel(base) : null;
+      const newRev = Math.max(snap.maxSeen, remote.rev) + 1;
+      const localNeeds = hM !== hL;
+      const needUpload = hM !== hR;
+
+      if (localNeeds) {
+        const local = { ...res.merged, sync: { remoteRev: needUpload ? newRev : remote.rev, baseHash } };
+        const w = await session.applySyncResult({ merged: local, expectRev: snap.rev, remoteRev: remote.rev });
+        if (!w.ok) {
+          if (w.code === 'CONFLICT') { cache = fromCache ? cache : null; continue; }
+          return w.code === 'NOT_OPEN' ? fin('LOCKED') : fin('ERROR', { detail: w.code });
+        }
+      }
+      if (needUpload) {
+        const uploaded = { ...res.merged, sync: { remoteRev: newRev, baseHash } };
+        const sealed = await session.sealRemote(uploaded, newRev);
+        if (!sealed.ok) return sealFail(sealed);
+        const pre = await drive.getMeta(meta.id); // Drive has no compare-and-swap: look right before writing
+        if (!pre.ok) return driveFail(pre);
+        if (pre.meta.headRevisionId !== meta.headRevisionId) { cache = null; continue; }
+        const up = await drive.update(meta.id, sealed.bytes);
+        if (!up.ok) return driveFail(up);
+        const chk = await drive.getMeta(meta.id);
+        if (!chk.ok) return driveFail(chk);
+        if (chk.meta.headRevisionId !== up.meta.headRevisionId) { cache = null; continue; } // someone wrote after us: merge again
+        const w = await session.applySyncResult({ base: uploaded, remoteRev: newRev }); // the base moves only after the re-check
+        if (!w.ok) return w.code === 'NOT_OPEN' ? fin('LOCKED') : fin('ERROR', { detail: w.code });
+        remember(up.meta, uploaded, newRev, snap);
+      } else {
+        const baseSame = bm.model ? (await hashModel(bm.model)) === hR : false;
+        if (!baseSame || snap.maxSeen < remote.rev) {
+          const w = await session.applySyncResult({ base: baseSame ? undefined : remote.model, remoteRev: remote.rev });
+          if (!w.ok) return w.code === 'NOT_OPEN' ? fin('LOCKED') : fin('ERROR', { detail: w.code });
+        }
+        remember(meta, remote.model, remote.rev, snap);
+      }
+      return fin(localNeeds || needUpload ? 'OK' : 'UP_TO_DATE', { lastSyncAt: now(), conflicts: res.conflicts.length });
+    }
+    return fin('RACE_RETRIES');
+  }
+
+  /** Runs `fn` under the one-tab lock; a tab that does not get it does nothing. */
+  async function withLock(fn) {
+    let out;
+    try {
+      out = await locks.request(SYNC_LOCK_NAME, { ifAvailable: true }, async (lock) => {
+        if (!lock) return { ok: true, code: 'UP_TO_DATE', skipped: true };
+        return fn();
+      });
+    } catch {
+      out = fin('ERROR', { detail: 'LOCK' });
+    }
+    return out || { ok: true, code: 'UP_TO_DATE', skipped: true };
+  }
+
+  function syncNow() {
+    if (running) return running;
+    running = withLock(runSync).catch(() => fin('ERROR')).finally(() => { running = null; });
+    return running;
+  }
+
+  /* ---- first device */
+
+  async function setupFirst(opts) {
+    const o = opts || {};
+    if (typeof o.pruneRevisions === 'boolean') prune = o.pruneRevisions;
+    if (session.getState() !== 'DaMo') return fin('LOCKED');
+    if (!oauth.getToken()) return fin('NEED_AUTH');
+    if (!online()) return fin('OFFLINE');
+    let snap = snapshot();
+    if (!snap) return fin('LOCKED');
+    if (snap.version !== 2 || snap.model.schema !== 2 || snap.pwKdfId !== SYNC_ARGON2ID) {
+      if (typeof o.master !== 'string') return { ok: false, code: snap.version === 2 && snap.pwKdfId !== SYNC_ARGON2ID && snap.model.schema === 2 ? 'KDF_WEAK' : 'NEED_MIGRATE' };
+      const r = await session.enableSync(o.master, { migrate: o.migrate === true });
+      if (!r.ok) return r;
+      snap = snapshot();
+      if (!snap) return fin('LOCKED');
+    }
+    if (snap.pwKdfId !== SYNC_ARGON2ID) return { ok: false, code: 'KDF_WEAK' }; // never upload a PBKDF2 slot to Drive
+    return withLock(async () => {
+      const l = await listCanonical();
+      if (!l.ok) return driveFail(l);
+      if (l.meta) {
+        const d = await drive.download(l.meta.id);
+        if (!d.ok) return driveFail(d);
+        const opened = await session.openRemote(d.bytes);
+        if (!opened.ok && opened.code === 'OTHER_VAULT') return fin('JOIN_REQUIRED', { info: opened.info });
+        if (!opened.ok && opened.code === 'NEEDS_MASTER') return fin('NEEDS_MASTER', { info: opened.info });
+        if (!opened.ok) return fin('ERROR', { detail: opened.code });
+        fileId = l.meta.id;
+        session.setSyncEnabled(true);
+        noteSyncedEpoch(snap.vaultId, snap.keyEpoch, l.meta.headRevisionId);
+        return runSync();
+      }
+      const newRev = snap.maxSeen + 1;
+      const uploaded = { ...snap.model, sync: { remoteRev: newRev, baseHash: null } };
+      const sealed = await session.sealRemote(uploaded, newRev);
+      if (!sealed.ok) return sealFail(sealed);
+      const c = await drive.create(sealed.bytes);
+      if (!c.ok) return driveFail(c);
+      // Two devices may have created the file at once: the oldest wins, the loser removes its own file and joins.
+      const again = await listCanonical();
+      if (again.ok && again.meta && again.meta.id !== c.meta.id) {
+        await drive.remove(c.meta.id);
+        fileId = null;
+        return fin('JOIN_REQUIRED', { duplicate: true });
+      }
+      fileId = c.meta.id;
+      session.setSyncEnabled(true);
+      let w = await session.applySyncResult({ merged: { ...snap.model, sync: uploaded.sync }, expectRev: snap.rev, base: uploaded, remoteRev: newRev });
+      if (!w.ok && w.code === 'CONFLICT') w = await session.applySyncResult({ base: uploaded, remoteRev: newRev }); // an edit slipped in: the sync field can wait
+      if (!w.ok) return w.code === 'NOT_OPEN' ? fin('LOCKED') : fin('ERROR', { detail: w.code });
+      remember(c.meta, uploaded, newRev, snap);
+      return fin('OK', { lastSyncAt: now(), created: true });
+    });
+  }
+
+  /* ---- second device / key change */
+
+  /** Downloads the canonical remote and reads its header through the session. */
+  async function fetchRemote() {
+    const l = await listCanonical();
+    if (!l.ok) return l;
+    if (!l.meta) return { ok: false, code: 'EMPTY' };
+    const d = await drive.download(l.meta.id);
+    if (!d.ok) return d;
+    const o = await session.openRemote(d.bytes);
+    return { ok: true, meta: l.meta, bytes: d.bytes, opened: o };
+  }
+
+  async function join(master, opts) {
+    if (session.getState() !== 'DaMo') return fin('LOCKED');
+    if (!oauth.getToken()) return fin('NEED_AUTH');
+    return withLock(async () => {
+      const r = await fetchRemote();
+      if (!r.ok) return r.code === 'EMPTY' ? fin('NEED_SETUP') : driveFail(r);
+      if (r.opened.ok || r.opened.code !== 'OTHER_VAULT') return { ok: false, code: r.opened.ok ? 'SAME_VAULT' : r.opened.code };
+      const info = r.opened.info;
+      const keep = opts && (opts.keepMaster !== undefined ? opts.keepMaster : opts.keepLocalMaster);
+      const j = await session.joinRemote(r.bytes, master, keep === undefined ? undefined : { keepLocalMaster: keep });
+      if (!j.ok) return j;
+      fileId = r.meta.id;
+      cache = null;
+      lastHead = null;
+      const snap = snapshot();
+      if (snap) noteSyncedEpoch(snap.vaultId, info.keyEpoch, r.meta.headRevisionId); // what Drive holds now; a rotation after joining is pushed by the next run
+      const s = await runSync();
+      return { ...j, sync: s };
+    });
+  }
+
+  async function adopt(master) {
+    if (session.getState() !== 'DaMo') return fin('LOCKED');
+    if (!oauth.getToken()) return fin('NEED_AUTH');
+    return withLock(async () => {
+      const r = await fetchRemote();
+      if (!r.ok) return r.code === 'EMPTY' ? fin('NEED_SETUP') : driveFail(r);
+      if (r.opened.ok || r.opened.code !== 'NEEDS_MASTER') return { ok: false, code: r.opened.ok ? 'SAME_EPOCH' : r.opened.code };
+      const info = r.opened.info;
+      const a = await session.adoptRemoteKey(r.bytes, master);
+      if (!a.ok) return a;
+      fileId = r.meta.id;
+      cache = null;
+      lastHead = null;
+      const snap = snapshot();
+      if (snap) noteSyncedEpoch(snap.vaultId, info.keyEpoch, r.meta.headRevisionId);
+      const s = await runSync();
+      return { ...a, sync: s };
+    });
+  }
+
+  /**
+   * After ROLLBACK or REMOTE_MISSING (or an unreadable file), once the person agreed: Drive gets this device's copy (base null: nothing is
+   * inferred). Works only against exactly what the person was shown: the head revision recorded with that status (opts.head overrides it;
+   * opts.missing for "no file"). A remote that opens as NEEDS_MASTER (a newer key epoch) or OTHER_VAULT is never overwritten. The head is
+   * compared again right before the write; any difference is CHANGED and nothing is written or pruned.
+   */
+  async function overwriteRemote(opts) {
+    if (session.getState() !== 'DaMo') return fin('LOCKED');
+    if (!oauth.getToken()) return fin('NEED_AUTH');
+    const shown = opts && (opts.head !== undefined || opts.missing === true) ? { head: opts.missing === true ? null : opts.head } : seen;
+    if (!shown) return { ok: false, code: 'CHANGED' }; // nothing was shown: run a sync first
+    return withLock(async () => {
+      const snap = snapshot();
+      if (!snap) return fin('LOCKED');
+      if (snap.version !== 2 || snap.model.schema !== 2 || snap.pwKdfId !== SYNC_ARGON2ID) return { ok: false, code: 'KDF_WEAK' };
+      const changed = () => { cache = null; return { ok: false, code: 'CHANGED' }; };
+      const l = await listCanonical();
+      if (!l.ok) return driveFail(l);
+      let meta = null;
+      let hdrRev = 0;
+      let pruneAfter = false;
+      if (shown.head === null) {
+        if (l.meta) return changed(); // a file appeared since the person saw "missing"
+      } else {
+        if (!l.meta || l.meta.headRevisionId !== shown.head) return changed();
+        meta = l.meta;
+        const d = await drive.download(meta.id);
+        if (!d.ok) return driveFail(d);
+        const again = await drive.getMeta(meta.id); // the bytes belong to the head the person saw
+        if (!again.ok) return driveFail(again);
+        if (again.meta.headRevisionId !== shown.head) return changed();
+        const o = await session.openRemote(d.bytes);
+        if (!o.ok && o.code === 'NEEDS_MASTER') return fin('NEEDS_MASTER', { info: o.info });
+        if (!o.ok && o.code === 'OTHER_VAULT') return fin('JOIN_REQUIRED', { info: o.info });
+        if (!o.ok && o.code === 'NOT_OPEN') return fin('LOCKED');
+        if (o.ok && o.rev >= snap.maxSeen) return changed(); // it is a normal remote now, not a rollback
+        if (!o.ok && o.code !== 'ROLLBACK' && o.code !== 'CORRUPT') return fin('ERROR', { detail: o.code });
+        hdrRev = o.info ? o.info.rev : o.ok ? o.rev : 0;
+        pruneAfter = !o.ok && o.code === 'ROLLBACK'; // an old copy under a key epoch this device already replaced
+      }
+      const newRev = Math.max(snap.maxSeen, hdrRev) + 1;
+      const uploaded = { ...snap.model, sync: { remoteRev: newRev, baseHash: null } };
+      const sealed = await session.sealRemote(uploaded, newRev);
+      if (!sealed.ok) return sealFail(sealed);
+      let up;
+      if (meta) {
+        const pre = await drive.getMeta(meta.id); // compare-before-write
+        if (!pre.ok) return driveFail(pre);
+        if (pre.meta.headRevisionId !== shown.head) return changed();
+        up = await drive.update(meta.id, sealed.bytes);
+      } else {
+        const again = await listCanonical();
+        if (!again.ok) return driveFail(again);
+        if (again.meta) return changed();
+        up = await drive.create(sealed.bytes);
+      }
+      if (!up.ok) return driveFail(up);
+      fileId = up.meta.id;
+      const chk = await drive.getMeta(up.meta.id);
+      if (!chk.ok) return driveFail(chk);
+      if (chk.meta.headRevisionId !== up.meta.headRevisionId) { cache = null; return fin('RACE_RETRIES'); } // written over: no prune, read again
+      if (pruneAfter && prune) await drive.pruneRevisions(up.meta.id, up.meta.headRevisionId);
+      const w = await session.applySyncResult({ base: uploaded, remoteRev: newRev });
+      if (!w.ok) return fin('ERROR', { detail: w.code });
+      session.setSyncEnabled(true);
+      remember(up.meta, uploaded, newRev, snap);
+      seen = null;
+      return fin('OK', { lastSyncAt: now(), overwritten: true });
+    });
+  }
+
+  async function disconnect(opts) {
+    const o = opts || {};
+    stop();
+    if (o.deleteRemote === true) {
+      if (!oauth.getToken()) return fin('NEED_AUTH');
+      const l = await drive.list();
+      if (!l.ok) return driveFail(l);
+      for (const f of l.files) {
+        const d = await drive.remove(f.id); // the file goes with all its revisions
+        if (!d.ok && d.code !== 'NOT_FOUND') return driveFail(d);
+      }
+    }
+    fileId = null;
+    cache = null;
+    lastHead = null;
+    if (session.getState() === 'DaMo') await session.resetSync();
+    else session.setSyncEnabled(false);
+    try { storage.removeItem(SYNC_EPOCH_KEY); } catch { /* advisory */ }
+    try { await oauth.revoke(); } catch { /* the token dies on its own within the hour */ }
+    try { oauth.forget(); } catch { /* nothing to forget */ }
+    status = { state: 'off', code: 'NEED_SETUP', lastSyncAt: 0, conflicts: 0 };
+    emitStatus();
+    return { ok: true };
+  }
+
+  /* ---- triggers */
+
+  function schedule(ms) {
+    if (!started) return;
+    if (debounce !== null) timers.clearTimeout(debounce);
+    debounce = timers.setTimeout(() => { debounce = null; if (session.getState() === 'DaMo') syncNow(); }, ms);
+  }
+
+  function start() {
+    if (started) return { ok: true };
+    started = true;
+    unsub = session.onChange((e) => {
+      if (!e) return;
+      if (e.type === 'state') {
+        if (e.state === 'DaMo') schedule(0);
+        else {
+          if (debounce !== null) { timers.clearTimeout(debounce); debounce = null; }
+          if (status.state !== 'off') setStatus('LOCKED');
+        }
+      } else if (e.type === 'model' && e.source !== 'sync') schedule(SYNC_DEBOUNCE_MS);
+    });
+    interval = timers.setInterval(() => { if (session.getState() === 'DaMo') syncNow(); }, SYNC_INTERVAL_MS);
+    if (globalThis.addEventListener) {
+      onlineHandler = () => { if (session.getState() === 'DaMo') syncNow(); };
+      globalThis.addEventListener('online', onlineHandler);
+    }
+    if (session.getState() === 'DaMo') schedule(0);
+    return { ok: true };
+  }
+
+  function stop() {
+    started = false;
+    if (debounce !== null) { timers.clearTimeout(debounce); debounce = null; }
+    if (interval !== null) { timers.clearInterval(interval); interval = null; }
+    if (unsub) { unsub(); unsub = null; }
+    if (onlineHandler && globalThis.removeEventListener) { globalThis.removeEventListener('online', onlineHandler); onlineHandler = null; }
+    return { ok: true };
+  }
+
+  return {
+    start,
+    stop,
+    syncNow,
+    setupFirst,
+    join,
+    adopt,
+    overwriteRemote,
+    disconnect,
+    getStatus: () => ({ ...status }),
+    onStatus(cb) {
+      listeners.add(cb);
+      return () => { listeners.delete(cb); };
+    },
+  };
+}
+
+// ===== src/syncwire.js =====
+// The one place that connects the sync UI to the sync modules (src/oauth.js, src/drive.js, src/syncengine.js).
+// Everything above this file (main.js, ui/*) sees only the shape described here.
+
+
+
+
+
+
+/**
+ * @returns {{
+ *   oauth: object,                          // consumeRedirect, beginSignIn, shouldSilentSignIn, getToken, tokenStatus, revoke, forget
+ *   isEnabled: () => boolean,               // the "sync is on" flag (localStorage, not secret); readable before any session exists
+ *   makeEngine: (session: object) => object // the sync engine for this session
+ * }}
+ */
+function swCreate() {
+  const oauth = { consumeRedirect, beginSignIn, shouldSilentSignIn, getToken, tokenStatus, revoke, forget };
+  const drive = createDrive({ getToken, apiOrigin: GOOGLE_API_ORIGIN });
+  return {
+    oauth,
+    isEnabled: readSyncEnabled,
+    makeEngine: (session) => createSyncEngine({ session, drive, oauth, randomId: () => crypto.randomUUID() }),
+  };
+}
+
 // ===== src/main.js =====
 
 
 
 
 
-function boot() {
+
+async function boot() {
   // Frame guard (plan 5d): the app stays hidden when embedded in another page.
   if (window.top !== window.self) return;
+
+  // Google sync (P4): what came back from a sign-in redirect is read first (the fragment is cleaned at once), and a silent
+  // sign-in happens BEFORE the lock screen, because leaving the page later would lock an open vault. Never throws, never blocks the app.
+  const sync = swCreate();
+  let redirect = { status: 'NONE' };
+  if (sync) {
+    try {
+      redirect = await sync.oauth.consumeRedirect();
+      if (redirect.status === 'NONE' && sync.oauth.shouldSilentSignIn({ syncEnabled: sync.isEnabled(), online: navigator.onLine !== false })) {
+        const r = await sync.oauth.beginSignIn({ silent: true });
+        if (r && r.ok === true) return; // the page is on its way to Google and comes back here
+      }
+    } catch (e) {
+      redirect = { status: 'NONE' };
+    }
+  }
 
   let store = null;
   let current = null;
@@ -12078,6 +15170,8 @@ function boot() {
   startApp({
     root: document.getElementById('view'),
     languages: navigator.languages,
+    sync,
+    redirect,
     now: () => Date.now(),
     randomId: () => crypto.randomUUID(),
     openSession() {
